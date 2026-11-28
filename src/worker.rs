@@ -5,12 +5,43 @@ use log::{error, info, trace, warn};
 use std::fmt::Debug;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
+
+/// Counts of records held for sending, shared between the client and the worker so that
+/// the client can enforce the queue limit on their sum.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// Records sent to the channel and not yet received by the worker.
+    pub pending: AtomicUsize,
+    /// Records in the worker's queue (including a chunk being sent).
+    pub queued: AtomicUsize,
+}
+
+impl Held {
+    pub fn total(&self) -> usize {
+        self.pending
+            .load(Ordering::Acquire)
+            .saturating_add(self.queued.load(Ordering::Acquire))
+    }
+}
 
 #[derive(Debug)]
 pub struct Worker {
     handler: Option<thread::JoinHandle<()>>,
+    /// Cleared when the worker thread ends, including by a panic.
+    alive: Arc<AtomicBool>,
+}
+
+/// Clears the flag when dropped, so that it is cleared even if the thread panics.
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Worker {
@@ -18,6 +49,7 @@ impl Worker {
         addr: A,
         conn_settings: ConnectionSettings,
         receiver: Receiver<Message>,
+        held: Arc<Held>,
         flush_period: Duration,
         flush_size: usize,
         recovery_settings: RecoverySettings,
@@ -26,11 +58,15 @@ impl Worker {
         A: ToSocketAddrs + Clone + Debug + Send + 'static,
     {
         let mut stream: Stream<A, TcpStream> = Stream::connect(addr, conn_settings)?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let guard = AliveGuard(alive.clone());
         let thread_builder = thread::Builder::new().name("fluent-worker-pool".to_owned());
         let handler = thread_builder.spawn(move || {
+            let _guard = guard;
             start_worker(
                 &mut stream,
                 receiver,
+                &held,
                 flush_period,
                 flush_size,
                 recovery_settings,
@@ -42,7 +78,13 @@ impl Worker {
 
         Ok(Self {
             handler: Some(handler),
+            alive,
         })
+    }
+
+    /// Whether the worker thread is still running.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     pub fn join_handler(&mut self) {
@@ -59,9 +101,12 @@ pub enum Message {
     Terminating(Sender<()>),
 }
 
+/// Keeps `held` up to date: a received record moves from `pending` to `queued`, and
+/// `queued` follows the queue's length after each message or flush.
 fn start_worker<S: WriteRead>(
     stream: S,
     receiver: Receiver<Message>,
+    held: &Held,
     flush_period: Duration,
     flush_size: usize,
     recovery_settings: RecoverySettings,
@@ -71,14 +116,25 @@ fn start_worker<S: WriteRead>(
 
     loop {
         match receiver.recv_timeout(flush_period) {
-            Ok(msg) => match handle_message(msg, &now, flush_period, flush_size, &mut queue) {
-                HandleResult::Queued => (),
-                HandleResult::Flushed => now = Instant::now(),
-                HandleResult::Terminated => break,
-            },
+            Ok(msg) => {
+                if matches!(msg, Message::Queuing(..)) {
+                    // Count it as queued before it leaves `pending`, so the total never
+                    // looks lower than it is.
+                    held.queued.fetch_add(1, Ordering::AcqRel);
+                    held.pending.fetch_sub(1, Ordering::AcqRel);
+                }
+                let result = handle_message(msg, &now, flush_period, flush_size, &mut queue);
+                held.queued.store(queue.len(), Ordering::Release);
+                match result {
+                    HandleResult::Queued => (),
+                    HandleResult::Flushed => now = Instant::now(),
+                    HandleResult::Terminated => break,
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 trace!("Start force flush messages");
                 queue.flush(Some(flush_size));
+                held.queued.store(queue.len(), Ordering::Release);
                 now = Instant::now();
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -160,6 +216,7 @@ mod tests {
             addr,
             settings,
             receiver,
+            Arc::new(Held::default()),
             Duration::from_millis(1),
             1,
             RecoverySettings::default(),
@@ -240,6 +297,7 @@ mod tests {
             start_worker(
                 WR,
                 receiver,
+                &Held::default(),
                 Duration::from_nanos(1),
                 1,
                 RecoverySettings::default(),
@@ -259,6 +317,7 @@ mod tests {
             start_worker(
                 WR,
                 receiver,
+                &Held::default(),
                 Duration::from_millis(1),
                 1,
                 RecoverySettings::default(),
@@ -268,5 +327,31 @@ mod tests {
         drop(sender);
 
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn worker_is_not_alive_after_its_thread_ends() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sender, receiver) = unbounded();
+        let worker = Worker::create(
+            addr,
+            ConnectionSettings::default(),
+            receiver,
+            Arc::new(Held::default()),
+            Duration::from_millis(1),
+            1,
+            RecoverySettings::default(),
+        )
+        .unwrap();
+        assert!(worker.is_alive());
+
+        // Dropping the sender disconnects the channel, so the worker thread ends.
+        drop(sender);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.is_alive() {
+            assert!(Instant::now() < deadline, "the worker thread did not end");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

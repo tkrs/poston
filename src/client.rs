@@ -2,7 +2,7 @@ use crate::buffer::Buffer;
 use crate::connect;
 use crate::error::ClientError;
 use crate::queue::RecoverySettings;
-use crate::worker::{Message, Worker};
+use crate::worker::{Held, Message, Worker};
 use crossbeam_channel::{Sender, bounded, unbounded};
 use log::{debug, error, info};
 use serde::Serialize;
@@ -10,6 +10,7 @@ use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 pub trait Client {
@@ -18,9 +19,13 @@ pub trait Client {
     /// Records are sent asynchronously by a worker thread, so returning `Ok` does not mean
     /// that the record has been delivered. It may still be discarded later, for example when
     /// sending fails in [`RecoveryMode::Discard`](crate::RecoveryMode::Discard) or when the
-    /// queue limit set by
-    /// [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries)
-    /// is reached. Such losses are reported only in the logs.
+    /// worker's queue is full. Such losses are reported only in the logs.
+    ///
+    /// With [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries),
+    /// this returns [`ClientError::QueueFull`] without blocking when that many records are
+    /// already held (in the channel to the worker and in its queue), and the record is not
+    /// queued. After [`Client::terminate`], this
+    /// returns [`ClientError::Terminated`].
     fn send<A>(&self, tag: String, a: &A, timestamp: SystemTime) -> Result<(), ClientError>
     where
         A: Serialize;
@@ -30,7 +35,20 @@ pub trait Client {
 pub struct WorkerPool {
     worker: Worker,
     sender: Sender<Message>,
-    terminated: AtomicBool,
+    /// Records waiting in the channel and in the worker's queue.
+    held: Arc<Held>,
+    /// Limit of the records held; `send` returns `QueueFull` when it is reached.
+    max_held: Option<usize>,
+    /// Whether `terminate` was called. `send` holds the read lock from its final check
+    /// until the record is in the channel (not while serializing), so that a concurrent
+    /// `terminate` cannot put the terminating message ahead of a record that `send`
+    /// reports as queued.
+    terminated: RwLock<bool>,
+    /// A copy of `terminated` for the cheap check before serializing, without the lock.
+    terminated_hint: AtomicBool,
+    /// The outcome of the first `terminate`, set once it has finished, so that later calls
+    /// can wait for it and report the same outcome.
+    terminate_done: (Mutex<Option<TerminateOutcome>>, Condvar),
 }
 
 impl WorkerPool {
@@ -44,7 +62,10 @@ impl WorkerPool {
     where
         A: ToSocketAddrs + Clone + Debug + Send + 'static,
     {
+        // The channel itself is unbounded (a bounded one would allocate its whole capacity
+        // up front); the queue limit is enforced on the `held` counts instead.
         let (sender, receiver) = unbounded();
+        let held = Arc::new(Held::default());
 
         info!("Worker creating...");
 
@@ -65,6 +86,7 @@ impl WorkerPool {
             addr.clone(),
             conn_settings,
             receiver,
+            held.clone(),
             settings.flush_period,
             settings.max_flush_entries,
             settings.recovery_settings,
@@ -73,7 +95,11 @@ impl WorkerPool {
         Ok(Self {
             worker,
             sender,
-            terminated: AtomicBool::new(false),
+            held,
+            max_held: settings.recovery_settings.max_queued_entries(),
+            terminated: RwLock::new(false),
+            terminated_hint: AtomicBool::new(false),
+            terminate_done: (Mutex::new(None), Condvar::new()),
         })
     }
 }
@@ -83,34 +109,151 @@ impl Client for WorkerPool {
     where
         A: Serialize,
     {
-        if self.terminated.load(Ordering::Acquire) {
+        // Cheap checks first, so that a refused record is not serialized.
+        if self.is_terminated() {
             debug!("Worker does already closed.");
-            return Ok(());
+            return Err(ClientError::Terminated);
+        }
+        if self.queue_is_full() {
+            return Err(self.queue_full_error());
         }
 
-        let buf = a.pack().map_err(ClientError::Buffer)?;
+        // Serialize without holding the lock: the caller's `Serialize` code may be slow, or
+        // may even call `send` on this pool, which would deadlock with a waiting
+        // `terminate`.
+        let buf = a.pack().map_err(|e| ClientError::Buffer(Box::new(e)))?;
 
+        let terminated = self.terminated.read().unwrap_or_else(|e| e.into_inner());
+        if *terminated {
+            return Err(ClientError::Terminated);
+        }
+        if !self.reserve() {
+            return Err(self.queue_full_error());
+        }
         self.sender
             .send(Message::Queuing(tag, timestamp, buf))
-            .map_err(ClientError::SendChannel)?;
-        Ok(())
+            .map_err(|_| {
+                self.held.pending.fetch_sub(1, Ordering::AcqRel);
+                ClientError::SendChannel
+            })
     }
 
     fn terminate(&self) -> Result<(), ClientError> {
-        if self.terminated.fetch_or(true, Ordering::SeqCst) {
-            info!("Worker does already terminated.");
-            return Ok(());
+        let receiver = {
+            let mut terminated = self.terminated.write().unwrap_or_else(|e| e.into_inner());
+            if *terminated {
+                drop(terminated);
+                info!("Worker does already terminated; waiting for it to finish.");
+                return self.wait_for_termination().into_result();
+            }
+            *terminated = true;
+            self.terminated_hint.store(true, Ordering::Release);
+
+            info!("Sending terminate message to worker.");
+            let (sender, receiver) = bounded::<()>(0);
+            if self.sender.send(Message::Terminating(sender)).is_err() {
+                self.finish_termination(TerminateOutcome::SendChannel);
+                return Err(ClientError::SendChannel);
+            }
+            receiver
+        };
+        let outcome = match receiver.recv() {
+            Ok(()) => TerminateOutcome::Done,
+            Err(_) => TerminateOutcome::ReceiveChannel,
+        };
+        self.finish_termination(outcome);
+        outcome.into_result()
+    }
+}
+
+impl WorkerPool {
+    /// `QueueFull`, or `SendChannel` if the worker has stopped: the counter is decremented
+    /// only by the worker, so it would otherwise stay at the limit for good.
+    fn queue_full_error(&self) -> ClientError {
+        if self.worker.is_alive() {
+            ClientError::QueueFull
+        } else {
+            ClientError::SendChannel
         }
+    }
 
-        info!("Sending terminate message to worker.");
+    fn finish_termination(&self, outcome: TerminateOutcome) {
+        let (done, cvar) = &self.terminate_done;
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+        cvar.notify_all();
+    }
 
-        let (sender, receiver) = bounded::<()>(0);
-        self.sender
-            .send(Message::Terminating(sender))
-            .map_err(ClientError::SendChannel)?;
-        receiver.recv().map_err(ClientError::RecieveChannel)?;
+    /// Waits for the first `terminate` to finish, and returns its outcome.
+    fn wait_for_termination(&self) -> TerminateOutcome {
+        let (done, cvar) = &self.terminate_done;
+        let done = done.lock().unwrap_or_else(|e| e.into_inner());
+        let done = cvar
+            .wait_while(done, |done| done.is_none())
+            .unwrap_or_else(|e| e.into_inner());
+        done.unwrap_or(TerminateOutcome::ReceiveChannel)
+    }
 
-        Ok(())
+    fn is_terminated(&self) -> bool {
+        self.terminated_hint.load(Ordering::Acquire)
+    }
+
+    fn queue_is_full(&self) -> bool {
+        self.max_held.is_some_and(|max| self.held.total() >= max)
+    }
+
+    /// Takes a slot in the channel for one record. Returns false if the limit is reached;
+    /// the counter is not changed then, so a refused send never makes others fail.
+    fn reserve(&self) -> bool {
+        let pending = &self.held.pending;
+        match self.max_held {
+            None => {
+                pending.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Some(max) => {
+                let mut n = pending.load(Ordering::Acquire);
+                loop {
+                    let queued = self.held.queued.load(Ordering::Acquire);
+                    if n.saturating_add(queued) >= max {
+                        // The worker moves a record from `pending` to `queued` in two steps,
+                        // so the two loads may count it twice; check `pending` again.
+                        let current = pending.load(Ordering::Acquire);
+                        if current < n {
+                            n = current;
+                            continue;
+                        }
+                        return false;
+                    }
+                    match pending.compare_exchange_weak(
+                        n,
+                        n + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(current) => n = current,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How the first `terminate` ended.
+#[derive(Debug, Clone, Copy)]
+enum TerminateOutcome {
+    Done,
+    SendChannel,
+    ReceiveChannel,
+}
+
+impl TerminateOutcome {
+    fn into_result(self) -> Result<(), ClientError> {
+        match self {
+            TerminateOutcome::Done => Ok(()),
+            TerminateOutcome::SendChannel => Err(ClientError::SendChannel),
+            TerminateOutcome::ReceiveChannel => Err(ClientError::ReceiveChannel),
+        }
     }
 }
 
@@ -150,11 +293,6 @@ pub struct Settings {
     pub read_retry_max_delay: Duration,
     pub read_retry_timeout: Duration,
 
-    #[deprecated(
-        since = "1.2.0",
-        note = "use `recovery_settings` instead, it has no effect"
-    )]
-    pub does_recover: bool,
     pub recovery_settings: RecoverySettings,
 }
 
@@ -174,8 +312,6 @@ impl Default for Settings {
             read_retry_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(1),
             read_timeout: Duration::from_secs(1),
-            #[allow(deprecated)]
-            does_recover: false,
             recovery_settings: RecoverySettings::default(),
         }
     }
