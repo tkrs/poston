@@ -69,8 +69,12 @@ impl RecoverySettings {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum RecoveryMode {
+    /// Discard chunks that fail to be sent.
     #[default]
     Discard,
+    /// Keep chunks that fail to be sent and retry them on the next flush.
+    ///
+    /// Chunks that fail to be packed are discarded, because retrying would fail the same way.
     Enqueue,
 }
 
