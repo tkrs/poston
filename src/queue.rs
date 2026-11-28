@@ -2,7 +2,7 @@ use log::{error, warn};
 use uuid::Uuid;
 
 use crate::connect::*;
-use crate::emitter::Emitter;
+use crate::emitter::{Emitter, EmitterError};
 use std::cmp;
 use std::collections::{HashMap, VecDeque};
 use std::time::SystemTime;
@@ -46,13 +46,19 @@ impl RecoverySettings {
         }
     }
 
-    /// Limits the number of entries held by the worker: entries waiting to be sent
-    /// plus, in [`RecoveryMode::Enqueue`], entries kept for retry.
+    /// Limits the number of entries held in the worker's queue: entries waiting
+    /// to be sent plus, in [`RecoveryMode::Enqueue`], entries kept for retry.
     ///
-    /// When the limit is reached, newly sent entries are discarded and entries
-    /// already held (including those kept for retry) are kept. The number of
-    /// discarded entries is logged at error level on each flush. Without this
-    /// setting, entries are kept without limit.
+    /// When the limit is reached, newly received entries are discarded and entries
+    /// already held (including those kept for retry) are kept. A warning is logged
+    /// when entries start to be discarded, and the number of discarded entries is
+    /// logged at error level on each flush. Without this setting, entries are kept
+    /// without limit.
+    ///
+    /// This limit applies only to the worker's queue. Entries sent by
+    /// [`Client::send`](crate::Client::send) first go through an unbounded channel,
+    /// and they keep piling up there while the worker is blocked in a write,
+    /// read, or reconnect retry; the limit applies once the worker receives them.
     ///
     /// `0` discards every entry.
     pub fn with_max_queued_entries(mut self, max_queued_entries: usize) -> Self {
@@ -162,24 +168,21 @@ impl<S: WriteRead> QueueHandler<S> {
 
         for emitter in emitters {
             if let Err(err) = emitter.emit(&mut self.flusher) {
-                match recovery_mode {
-                    RecoveryMode::Discard => {
-                        error!(
-                            "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
-                            emitter.tag(),
-                            emitter.chunk_id(),
-                            err
-                        );
-                    }
-                    RecoveryMode::Enqueue => {
-                        warn!(
-                            "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
-                            emitter.tag(),
-                            emitter.chunk_id(),
-                            err
-                        );
-                        newly_failed.push(emitter);
-                    }
+                if should_retry(recovery_mode, &err) {
+                    warn!(
+                        "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
+                        emitter.tag(),
+                        emitter.chunk_id(),
+                        err
+                    );
+                    newly_failed.push(emitter);
+                } else {
+                    error!(
+                        "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
+                        emitter.tag(),
+                        emitter.chunk_id(),
+                        err
+                    );
                 }
             }
         }
@@ -195,6 +198,14 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>) {
         // Flushing never increases the number of held entries, so checking here is enough.
         if self.is_full() {
+            if self.discarded == 0 {
+                warn!(
+                    "Queue reached the limit ({}); new entries are discarded",
+                    self.recovery_settings
+                        .max_queued_entries
+                        .unwrap_or_default()
+                );
+            }
             self.discarded += 1;
             return;
         }
@@ -208,6 +219,18 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 
     fn len(&self) -> usize {
         self.messages.len() + self.failed_entries
+    }
+}
+
+/// Whether a chunk that failed with `err` should be kept for retry.
+///
+/// Errors from packing the chunk are not retried, because retrying would fail the same way
+/// and the chunk would hold its place in the queue forever.
+fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
+    match (mode, err) {
+        (RecoveryMode::Discard, _) => false,
+        (RecoveryMode::Enqueue, EmitterError::Buffer(_)) => false,
+        (RecoveryMode::Enqueue, EmitterError::Stream(_)) => true,
     }
 }
 
@@ -614,5 +637,20 @@ mod tests {
                 ("b".to_string(), 1)
             ]
         );
+    }
+
+    #[test]
+    fn test_should_retry() {
+        use crate::buffer::BufferError;
+        use rmp_serde::encode::Error as EncodeError;
+
+        let buffer_err =
+            || EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
+        let stream_err = || EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
+
+        assert!(should_retry(RecoveryMode::Enqueue, &stream_err()));
+        assert!(!should_retry(RecoveryMode::Enqueue, &buffer_err()));
+        assert!(!should_retry(RecoveryMode::Discard, &stream_err()));
+        assert!(!should_retry(RecoveryMode::Discard, &buffer_err()));
     }
 }
