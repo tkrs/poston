@@ -10,6 +10,8 @@ pub struct Emitter {
     tag: String,
     chunk_id: String,
     entries: Vec<(SystemTime, Vec<u8>)>,
+    /// How many times sending this chunk has failed with an error kept for retry.
+    failures: u32,
 }
 
 impl Emitter {
@@ -19,7 +21,14 @@ impl Emitter {
             tag,
             chunk_id,
             entries,
+            failures: 0,
         }
+    }
+
+    /// Records a failed attempt and returns how many attempts have failed.
+    pub fn record_failure(&mut self) -> u32 {
+        self.failures = self.failures.saturating_add(1);
+        self.failures
     }
 
     pub fn tag(&self) -> &str {
@@ -28,6 +37,11 @@ impl Emitter {
 
     pub fn chunk_id(&self) -> &str {
         &self.chunk_id
+    }
+
+    #[cfg(test)]
+    pub fn failures(&self) -> u32 {
+        self.failures
     }
 
     #[cfg(test)]

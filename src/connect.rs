@@ -14,10 +14,6 @@ pub trait Connect<T> {
     fn close(&mut self) -> io::Result<()>;
 }
 
-pub trait Reconnect {
-    fn reconnect(&mut self) -> io::Result<()>;
-}
-
 pub trait WriteRead {
     fn write_and_read(&mut self, buf: &[u8], chunk: &str) -> Result<(), StreamError>;
 }
@@ -95,7 +91,7 @@ where
     }
 }
 
-impl<A, S> Reconnect for Stream<A, S>
+impl<A, S> Stream<A, S>
 where
     A: ToSocketAddrs + Clone + Debug,
     S: Connect<S>,
@@ -184,15 +180,17 @@ where
                     debug!("Failed to read response, chunk: {}, cause: {:?}", chunk, e);
                     use io::ErrorKind::*;
                     return Err(match e.kind() {
+                        // The reply may still come; keep reading.
                         WouldBlock | TimedOut => RetryError::Transient(StreamError::Network(e)),
-                        UnexpectedEof | BrokenPipe | ConnectionAborted | ConnectionRefused
-                        | ConnectionReset => {
+                        // EOF, reset, or anything else: the connection is unusable, or part of
+                        // the reply may be left in the socket. Reconnect before the chunk is
+                        // written again.
+                        _ => {
                             if let Err(err) = self.close() {
                                 debug!("Failed to close the stream, cause: {:?}", err);
                             }
                             RetryError::Permanent(StreamError::Network(e))
                         }
-                        _ => RetryError::Permanent(StreamError::Network(e)),
                     });
                 }
                 Ok(())
@@ -330,6 +328,8 @@ struct Backoff {
 }
 
 impl Backoff {
+    const MIN_DELAY: Duration = Duration::from_millis(1);
+
     /// Calls `op` until it succeeds, returns [`RetryError::Permanent`], or the timeout passes.
     fn retry<T, E>(self, op: impl FnMut() -> Result<T, RetryError<E>>) -> Result<T, RetryError<E>> {
         op.retry(self.delays(Instant::now()))
@@ -340,8 +340,9 @@ impl Backoff {
 
     fn delays(self, start: Instant) -> Delays {
         Delays {
-            current: self.initial_delay,
-            max: self.max_delay,
+            // A zero delay would never grow and retry without sleeping.
+            current: self.initial_delay.max(Self::MIN_DELAY),
+            max: self.max_delay.max(Self::MIN_DELAY),
             start,
             timeout: self.timeout,
         }
@@ -403,7 +404,7 @@ pub enum StreamError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Connect, ConnectionSettings, Reconnect, Stream};
+    use super::{Connect, ConnectionSettings, Stream};
     use super::{Duration, ToSocketAddrs, io};
     use std::collections::VecDeque;
     use std::convert::From;
@@ -829,6 +830,25 @@ mod tests {
                 ..huge
             };
             assert_eq!(b.delays(Instant::now()).next(), None);
+        }
+
+        #[test]
+        fn zero_initial_delay_still_grows() {
+            let b = Backoff {
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::from_secs(1),
+                timeout: Duration::from_secs(3600),
+            };
+            let delays: Vec<_> = b.delays(Instant::now()).take(20).collect();
+            assert!(delays.iter().all(|d| !d.is_zero()));
+            assert!(delays.last().unwrap() > &Duration::from_millis(100));
+
+            // A zero max delay does not make the delays zero either.
+            let zero = Backoff {
+                max_delay: Duration::ZERO,
+                ..b
+            };
+            assert!(zero.delays(Instant::now()).take(5).all(|d| !d.is_zero()));
         }
 
         #[test]
