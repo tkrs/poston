@@ -10,6 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 /// Minimum interval between reports of entries discarded by the queue limit.
 const DISCARD_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Default initial interval before retrying after fluentd was unreachable.
+const DEFAULT_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(1);
+/// Default maximum interval before retrying after fluentd was unreachable.
+const DEFAULT_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(10);
+
 pub trait Queue {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>);
     fn flush(&mut self, size: Option<usize>);
@@ -35,17 +40,24 @@ pub struct QueueHandler<S: WriteRead> {
     last_discard_report: Option<Instant>,
     /// When the warning about the queue limit was last logged.
     last_discard_warning: Option<Instant>,
+    /// No chunk is sent before this time, after fluentd was found unreachable.
+    retry_at: Option<Instant>,
+    /// The interval used for the last `retry_at`; doubles on each consecutive failure.
+    retry_interval: Option<Duration>,
 }
 
-/// What to do with the remaining chunks after one fails.
+/// Which flush is emitting chunks.
+///
+/// Both stop at the first network error: fluentd then seems unreachable, every remaining
+/// chunk would likely fail too, and each attempt could block until the retry timeout.
+/// Other failures (pack failure, ack mismatch, malformed reply) concern one chunk and do
+/// not wait for retries, so the remaining chunks are still sent.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum OnFailure {
-    /// Normal flush: in Enqueue mode, stop at the first failure kept for retry,
-    /// so that newer records never overtake older ones.
-    KeepOrder,
-    /// Shutdown flush: stop at the first network error, so that shutdown does not block
-    /// for the retry timeout once per remaining chunk. Other failures (pack failure, ack
-    /// mismatch, malformed reply) are not retried, so the remaining chunks are still sent.
+enum FlushKind {
+    /// Normal flush: the remaining chunks are postponed to the next flush, which waits for
+    /// the retry interval.
+    Normal,
+    /// Last flush before shutdown: the remaining chunks are reported as discarded.
     Shutdown,
 }
 
@@ -58,17 +70,53 @@ struct Message {
     raw: Vec<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RecoverySettings {
     recovery_mode: RecoveryMode,
     max_queued_entries: Option<usize>,
+    max_retries: Option<u32>,
+    retry_initial_interval: Duration,
+    retry_max_interval: Duration,
 }
+
+impl Default for RecoverySettings {
+    fn default() -> Self {
+        Self::new(RecoveryMode::default())
+    }
+}
+
 impl RecoverySettings {
     pub fn new(recovery_mode: RecoveryMode) -> Self {
         Self {
             recovery_mode,
             max_queued_entries: None,
+            max_retries: None,
+            retry_initial_interval: DEFAULT_RETRY_INITIAL_INTERVAL,
+            retry_max_interval: DEFAULT_RETRY_MAX_INTERVAL,
         }
+    }
+
+    /// Limits how many times a chunk kept for retry in [`RecoveryMode::Enqueue`] is
+    /// sent again. A chunk that still fails after `max_retries` retries is discarded with
+    /// an error log. Without this setting, chunks are retried without limit.
+    ///
+    /// Chunks that were not attempted because an earlier chunk failed do not count.
+    pub fn with_max_retries(mut self, max_retries: u32) -> Self {
+        self.max_retries = Some(max_retries);
+        self
+    }
+
+    /// Sets how long to wait before sending again after fluentd was found unreachable
+    /// (a network error after the write, read, and reconnect retries).
+    ///
+    /// The wait starts at `initial` and doubles on each consecutive failure up to `max`,
+    /// and goes back to `initial` once a chunk is sent. While waiting, new entries are
+    /// queued (see [`RecoverySettings::with_max_queued_entries`]). The defaults are 1 second
+    /// and 10 seconds. The last flush before shutdown does not wait.
+    pub fn with_retry_interval(mut self, initial: Duration, max: Duration) -> Self {
+        self.retry_initial_interval = initial;
+        self.retry_max_interval = max;
+        self
     }
 
     /// Limits the number of entries held in the worker's queue: entries waiting
@@ -98,14 +146,19 @@ impl RecoverySettings {
 /// before it counts as failed. If a chunk is written but its ack is not received (for
 /// example on a read timeout), the chunk is sent again, so fluentd may receive the same
 /// records twice.
+///
+/// In both modes, when a chunk fails with a network error, the chunks after it in the same
+/// flush are not attempted; they are sent on a later flush, after the retry interval (see
+/// [`RecoverySettings::with_retry_interval`]).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum RecoveryMode {
-    /// Discard chunks that fail to be sent.
+    /// Discard chunks that fail to be sent. A chunk whose ack read timed out may still have
+    /// been delivered.
     #[default]
     Discard,
-    /// Keep chunks that fail to be sent because of a network error, and retry them on the
-    /// next flush (at-least-once delivery). Chunks that fail for another reason (for
-    /// example an ack mismatch) are discarded.
+    /// Keep chunks that fail to be sent because of a network error, and retry them on a
+    /// later flush (at-least-once delivery); see [`RecoverySettings::with_max_retries`].
+    /// Chunks that fail for another reason (for example an ack mismatch) are discarded.
     Enqueue,
 }
 
@@ -120,7 +173,29 @@ impl<S: WriteRead> QueueHandler<S> {
             discarded: 0,
             last_discard_report: None,
             last_discard_warning: None,
+            retry_at: None,
+            retry_interval: None,
         }
+    }
+
+    /// Whether to wait before sending again, after fluentd was found unreachable.
+    fn waiting_for_retry(&self) -> bool {
+        self.retry_at.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Schedules the next attempt after fluentd was found unreachable.
+    fn schedule_retry(&mut self) {
+        let settings = &self.recovery_settings;
+        let interval = match self.retry_interval {
+            None => settings.retry_initial_interval,
+            Some(prev) => prev.saturating_mul(2).min(settings.retry_max_interval),
+        };
+        self.retry_interval = Some(interval);
+        self.retry_at = Instant::now().checked_add(interval);
+        warn!(
+            "fluentd seems unreachable; the next attempt is in {:?}",
+            interval
+        );
     }
 
     fn pop_failed(&mut self) -> Option<Emitter> {
@@ -187,6 +262,9 @@ impl<S: WriteRead> QueueHandler<S> {
         if self.messages.is_empty() && self.failed_emitters.is_empty() {
             return;
         }
+        if self.waiting_for_retry() {
+            return;
+        }
 
         // Re-emit previously failed emitters first to keep delivery order,
         // counting their entries against `size`.
@@ -207,29 +285,43 @@ impl<S: WriteRead> QueueHandler<S> {
             emitters.extend(self.grouped_emitters(size.map(|_| budget)));
         }
 
-        self.emit(emitters, OnFailure::KeepOrder);
+        self.emit(emitters, FlushKind::Normal);
     }
 
     /// Emits `emitters` in order. Emitters that fail and are kept for retry, and those
     /// not attempted, are put back to the front of the retry queue in order.
-    fn emit(&mut self, emitters: Vec<Emitter>, on_failure: OnFailure) {
-        let recovery_mode = self.recovery_settings.recovery_mode;
-        let mut newly_failed = Vec::new();
+    fn emit(&mut self, emitters: Vec<Emitter>, kind: FlushKind) {
+        let settings = self.recovery_settings;
+        let mut kept = Vec::new();
 
         let mut emitters = emitters.into_iter();
-        while let Some(emitter) = emitters.next() {
+        while let Some(mut emitter) = emitters.next() {
             let Err(err) = emitter.emit(&mut self.flusher) else {
+                // fluentd is reachable again.
+                self.retry_interval = None;
+                self.retry_at = None;
                 continue;
             };
-            let retried = should_retry(recovery_mode, &err);
-            if retried {
-                warn!(
-                    "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
-                    emitter.tag(),
-                    emitter.chunk_id(),
-                    err
-                );
-                newly_failed.push(emitter);
+            let network = is_network_error(&err);
+            if settings.recovery_mode == RecoveryMode::Enqueue && network {
+                let failures = emitter.record_failure();
+                if settings.max_retries.is_some_and(|max| failures > max) {
+                    error!(
+                        "Tag '{}' error occurred during emitting messages; they are discarded after {} retries. chunk: {}, cause: '{:?}'",
+                        emitter.tag(),
+                        failures - 1,
+                        emitter.chunk_id(),
+                        err
+                    );
+                } else {
+                    warn!(
+                        "Tag '{}' error occurred during emitting messages; they will be retried on a later attempt, chunk: {}. cause: '{:?}'",
+                        emitter.tag(),
+                        emitter.chunk_id(),
+                        err
+                    );
+                    kept.push(emitter);
+                }
             } else {
                 error!(
                     "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
@@ -239,31 +331,33 @@ impl<S: WriteRead> QueueHandler<S> {
                 );
             }
 
-            let stop = should_stop(on_failure, retried, &err);
-            if stop {
+            if network {
                 let remaining = emitters.len();
-                if remaining > 0 {
-                    match on_failure {
-                        OnFailure::KeepOrder => debug!(
-                            "{} remaining chunks are postponed to the next attempt",
-                            remaining
-                        ),
-                        OnFailure::Shutdown => warn!(
-                            "{} remaining chunks are not sent before shutdown",
-                            remaining
-                        ),
+                match kind {
+                    FlushKind::Normal => {
+                        if remaining > 0 {
+                            debug!(
+                                "{} remaining chunks are postponed to a later attempt",
+                                remaining
+                            );
+                        }
+                        self.schedule_retry();
                     }
-                    // Keep them in the queue: retried on the next flush, or counted as
-                    // discarded on shutdown.
-                    newly_failed.extend(emitters.by_ref());
+                    FlushKind::Shutdown if remaining > 0 => warn!(
+                        "{} remaining chunks are not sent before shutdown",
+                        remaining
+                    ),
+                    FlushKind::Shutdown => {}
                 }
+                // Keep them in the queue: sent on a later flush, or counted as discarded
+                // on shutdown.
+                kept.extend(emitters.by_ref());
                 break;
             }
         }
 
-        // Emitters that failed or were not attempted in this round are older than
-        // the ones still waiting.
-        for emitter in newly_failed.into_iter().rev() {
+        // Emitters kept in this round are older than the ones still waiting.
+        for emitter in kept.into_iter().rev() {
             self.push_failed_front(emitter);
         }
     }
@@ -307,7 +401,7 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
         while !self.messages.is_empty() {
             emitters.extend(self.grouped_emitters(Some(size)));
         }
-        self.emit(emitters, OnFailure::Shutdown);
+        self.emit(emitters, FlushKind::Shutdown);
         self.report_discarded(true);
     }
 
@@ -316,28 +410,14 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
     }
 }
 
-/// Whether a chunk that failed with `err` should be kept for retry.
+/// Whether `err` is a network error (connect, write, or read failed).
 ///
-/// Only network errors (connect, write, or read failed) are retried. They affect every
-/// chunk alike while fluentd is unreachable, so stopping at the first one keeps the order
-/// without holding back chunks that could be sent. Other errors (pack failure, ack
+/// Only network errors are retried in Enqueue mode, and they stop a flush. They affect
+/// every chunk alike while fluentd is unreachable. Other errors (pack failure, ack
 /// mismatch, malformed reply) concern one chunk, and retrying it could block every later
 /// chunk, so that chunk is discarded.
-fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
-    mode == RecoveryMode::Enqueue && is_network_error(err)
-}
-
-/// Whether `err` is a network error (connect, write, or read failed).
 fn is_network_error(err: &EmitterError) -> bool {
     matches!(err, EmitterError::Stream(StreamError::Network(_)))
-}
-
-/// Whether to stop emitting the remaining chunks after a chunk failed with `err`.
-fn should_stop(on_failure: OnFailure, retried: bool, err: &EmitterError) -> bool {
-    match on_failure {
-        OnFailure::KeepOrder => retried,
-        OnFailure::Shutdown => is_network_error(err),
-    }
 }
 
 impl<S: WriteRead> Drop for QueueHandler<S> {
@@ -361,6 +441,11 @@ mod tests {
     fn network_err() -> StreamError {
         StreamError::Network(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
     }
+
+    /// Settings that retry right away, so that tests do not wait for the retry interval.
+    fn no_wait(mode: RecoveryMode) -> RecoverySettings {
+        RecoverySettings::new(mode).with_retry_interval(Duration::ZERO, Duration::ZERO)
+    }
     use itertools::Itertools;
 
     #[test]
@@ -372,7 +457,7 @@ mod tests {
             }
         }
 
-        let mut queue = QueueHandler::new(W, RecoverySettings::new(RecoveryMode::Discard));
+        let mut queue = QueueHandler::new(W, no_wait(RecoveryMode::Discard));
 
         let now = SystemTime::now();
 
@@ -421,7 +506,7 @@ mod tests {
             }
         }
 
-        let mut queue = QueueHandler::new(W, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(W, no_wait(RecoveryMode::Enqueue));
 
         let now = SystemTime::now();
 
@@ -451,7 +536,7 @@ mod tests {
             }
         }
 
-        let mut queue = QueueHandler::new(W, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(W, no_wait(RecoveryMode::Enqueue));
 
         let now = SystemTime::now();
 
@@ -525,7 +610,7 @@ mod tests {
             sent: 0,
         };
         {
-            let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+            let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
             let now = SystemTime::now();
             queue.push("a".to_string(), now, vec![0u8]);
             queue.push("b".to_string(), now, vec![1u8]);
@@ -565,7 +650,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
 
         // Three failed chunks of tag "a": sizes 2, 2, 1 (in this order).
         for n in [2, 2, 1] {
@@ -617,7 +702,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
         for _ in 0..5 {
             queue.push("a".to_string(), now, vec![0xc0]);
         }
@@ -635,7 +720,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let settings = RecoverySettings::new(RecoveryMode::Enqueue).with_max_queued_entries(4);
+        let settings = no_wait(RecoveryMode::Enqueue).with_max_queued_entries(4);
         let mut queue = QueueHandler::new(&mut w, settings);
 
         // A failed chunk of 3 entries is kept for retry.
@@ -687,7 +772,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let settings = RecoverySettings::new(RecoveryMode::Enqueue).with_max_queued_entries(5);
+        let settings = no_wait(RecoveryMode::Enqueue).with_max_queued_entries(5);
         let mut queue = QueueHandler::new(&mut w, settings);
 
         // Two failed chunks of 2 entries each.
@@ -715,7 +800,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let settings = RecoverySettings::new(RecoveryMode::Discard).with_max_queued_entries(3);
+        let settings = no_wait(RecoveryMode::Discard).with_max_queued_entries(3);
         let mut queue = QueueHandler::new(&mut w, settings);
 
         for i in 0..5u8 {
@@ -741,7 +826,7 @@ mod tests {
             fail: false,
             sent: Vec::new(),
         };
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::default());
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Discard));
         let now = SystemTime::now();
         for tag in ["c", "a", "c", "b", "a"] {
             queue.push(tag.to_string(), now, vec![0xc0]);
@@ -761,22 +846,16 @@ mod tests {
     }
 
     #[test]
-    fn test_should_retry() {
+    fn test_is_network_error() {
         use crate::buffer::BufferError;
         use rmp_serde::encode::Error as EncodeError;
 
-        let buffer_err =
-            || EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
-        let network = || EmitterError::Stream(network_err());
-        let ack_mismatch =
-            || EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
+        let pack_err = EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
+        let ack_mismatch = EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
 
-        assert!(should_retry(RecoveryMode::Enqueue, &network()));
-        assert!(!should_retry(RecoveryMode::Enqueue, &ack_mismatch()));
-        assert!(!should_retry(RecoveryMode::Enqueue, &buffer_err()));
-        assert!(!should_retry(RecoveryMode::Discard, &network()));
-        assert!(!should_retry(RecoveryMode::Discard, &ack_mismatch()));
-        assert!(!should_retry(RecoveryMode::Discard, &buffer_err()));
+        assert!(is_network_error(&EmitterError::Stream(network_err())));
+        assert!(!is_network_error(&ack_mismatch));
+        assert!(!is_network_error(&pack_err));
     }
 
     #[test]
@@ -803,7 +882,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
         queue.push("a".to_string(), now, vec![0xc0]);
         queue.push("b".to_string(), now, vec![0xc0]);
         queue.push("a".to_string(), now, vec![0xc0]);
@@ -852,7 +931,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
         for tag in ["a", "b", "c"] {
             queue.push(tag.to_string(), now, vec![0xc0]);
         }
@@ -870,7 +949,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
         for tag in ["a", "b", "c"] {
             queue.push(tag.to_string(), now, vec![0xc0]);
         }
@@ -888,7 +967,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
         for _ in 0..5 {
             queue.push("a".to_string(), now, vec![0xc0]);
         }
@@ -913,7 +992,7 @@ mod tests {
 
         let mut w = Down { calls: 0 };
         let now = SystemTime::now();
-        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
         for tag in ["a", "b", "c"] {
             queue.push(tag.to_string(), now, vec![0xc0]);
         }
@@ -923,21 +1002,131 @@ mod tests {
         assert_eq!(queue.len(), 3);
     }
 
+    /// Fails with a network error while `down`, and records the tags of sent chunks.
+    struct Switch {
+        down: bool,
+        calls: usize,
+        sent: Vec<u8>,
+    }
+    impl WriteRead for &mut Switch {
+        fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+            self.calls += 1;
+            if self.down {
+                Err(network_err())
+            } else {
+                // buf = [0x93, 0xa1, tag, ...] for one-character tags.
+                self.sent.push(buf[2]);
+                Ok(())
+            }
+        }
+    }
+
+    fn switch(down: bool) -> Switch {
+        Switch {
+            down,
+            calls: 0,
+            sent: Vec::new(),
+        }
+    }
+
     #[test]
-    fn test_should_stop() {
-        use crate::buffer::BufferError;
-        use rmp_serde::encode::Error as EncodeError;
+    fn test_waits_for_the_retry_interval_after_a_network_error() {
+        let mut w = switch(true);
+        let now = SystemTime::now();
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue)
+            .with_retry_interval(Duration::from_secs(3600), Duration::from_secs(3600));
+        let mut queue = QueueHandler::new(&mut w, settings);
+        queue.push("a".to_string(), now, vec![0xc0]);
 
-        let pack_err = EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
-        let network = EmitterError::Stream(network_err());
-        let ack_mismatch = EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
+        queue.flush(None);
+        assert_eq!(queue.flusher.calls, 1);
 
-        assert!(should_stop(OnFailure::KeepOrder, true, &network));
-        assert!(!should_stop(OnFailure::KeepOrder, false, &ack_mismatch));
-        assert!(!should_stop(OnFailure::KeepOrder, false, &pack_err));
+        // Within the retry interval, nothing is sent, even with new entries.
+        queue.push("b".to_string(), now, vec![0xc0]);
+        queue.flush(None);
+        assert_eq!(queue.flusher.calls, 1);
+        assert_eq!(queue.len(), 2);
 
-        assert!(should_stop(OnFailure::Shutdown, false, &network));
-        assert!(!should_stop(OnFailure::Shutdown, false, &ack_mismatch));
-        assert!(!should_stop(OnFailure::Shutdown, false, &pack_err));
+        // Once the interval has passed and fluentd is back, the chunks are sent in order
+        // and the interval is reset.
+        queue.retry_at = Some(Instant::now());
+        queue.flusher.down = false;
+        queue.flush(None);
+        assert_eq!(queue.flusher.sent, vec![b'a', b'b']);
+        assert_eq!(queue.retry_interval, None);
+        assert_eq!(queue.retry_at, None);
+    }
+
+    #[test]
+    fn test_retry_interval_doubles_up_to_the_max() {
+        let mut w = switch(true);
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue)
+            .with_retry_interval(Duration::from_secs(1), Duration::from_secs(3));
+        let mut queue = QueueHandler::new(&mut w, settings);
+        let mut intervals = Vec::new();
+        for _ in 0..4 {
+            queue.schedule_retry();
+            intervals.push(queue.retry_interval.unwrap().as_secs());
+        }
+        assert_eq!(intervals, vec![1, 2, 3, 3]);
+    }
+
+    #[test]
+    fn test_chunk_is_discarded_after_max_retries() {
+        let mut w = switch(true);
+        let now = SystemTime::now();
+        let mut queue =
+            QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue).with_max_retries(2));
+        queue.push("a".to_string(), now, vec![0xc0]);
+
+        // The first attempt and 2 retries fail; the chunk is kept until then.
+        for failures in 1..=2 {
+            queue.flush(None);
+            assert_eq!(queue.failed_emitters[0].failures(), failures);
+        }
+        // The 3rd failure exceeds 2 retries, so the chunk is discarded.
+        queue.flush(None);
+        assert_eq!(queue.flusher.calls, 3);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_postponed_chunks_do_not_count_as_failures() {
+        let mut w = switch(true);
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
+        queue.push("a".to_string(), now, vec![0xc0]);
+        queue.push("b".to_string(), now, vec![0xc0]);
+
+        queue.flush(None);
+        assert_eq!(queue.flusher.calls, 1);
+        assert_eq!(
+            queue
+                .failed_emitters
+                .iter()
+                .map(|e| (e.tag().to_string(), e.failures()))
+                .collect::<Vec<_>>(),
+            vec![("a".to_string(), 1), ("b".to_string(), 0)]
+        );
+    }
+
+    #[test]
+    fn test_discard_mode_postpones_untried_chunks_after_a_network_error() {
+        let mut w = switch(true);
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Discard));
+        for tag in ["a", "b", "c"] {
+            queue.push(tag.to_string(), now, vec![0xc0]);
+        }
+
+        // "a" fails and is discarded; "b" and "c" are not attempted and are kept.
+        queue.flush(None);
+        assert_eq!(queue.flusher.calls, 1);
+        assert_eq!(queue.len(), 2);
+
+        queue.flusher.down = false;
+        queue.flush(None);
+        assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
+        assert_eq!(queue.len(), 0);
     }
 }

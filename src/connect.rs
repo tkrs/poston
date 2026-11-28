@@ -14,10 +14,6 @@ pub trait Connect<T> {
     fn close(&mut self) -> io::Result<()>;
 }
 
-pub trait Reconnect {
-    fn reconnect(&mut self) -> io::Result<()>;
-}
-
 pub trait WriteRead {
     fn write_and_read(&mut self, buf: &[u8], chunk: &str) -> Result<(), StreamError>;
 }
@@ -95,14 +91,19 @@ where
     }
 }
 
-impl<A, S> Reconnect for Stream<A, S>
+impl<A, S> Stream<A, S>
 where
     A: ToSocketAddrs + Clone + Debug,
     S: Connect<S>,
 {
-    fn reconnect(&mut self) -> io::Result<()> {
+    /// Reconnects, retrying for at most `limit` (or the connect retry timeout if shorter).
+    fn reconnect_within(&mut self, limit: Duration) -> io::Result<()> {
         debug!("Start reconnect()");
-        let stream = connect_with_retry(self.addr.clone(), self.settings)?;
+        let settings = ConnectionSettings {
+            connect_retry_timeout: self.settings.connect_retry_timeout.min(limit),
+            ..self.settings
+        };
+        let stream = connect_with_retry(self.addr.clone(), settings)?;
         self.should_reconnect = false;
         self.stream = stream;
         debug!("End reconnect()");
@@ -143,10 +144,14 @@ where
             max_delay: self.write_retry_max_delay(),
             timeout: self.write_retry_timeout(),
         };
+        let start = Instant::now();
 
         let op = || {
             if self.should_reconnect() {
-                self.reconnect()
+                // Reconnect within the time left for this write, so that a reconnect with a
+                // longer connect retry timeout does not hold the write past its timeout.
+                let left = backoff.timeout.saturating_sub(start.elapsed());
+                self.reconnect_within(left)
                     .map_err(|e| RetryError::Transient(StreamError::Network(e)))?;
             }
             self.write_all(buf)
@@ -192,7 +197,14 @@ where
                             }
                             RetryError::Permanent(StreamError::Network(e))
                         }
-                        _ => RetryError::Permanent(StreamError::Network(e)),
+                        _ => {
+                            // Part of the reply may be left in the socket; reconnect before
+                            // the chunk is written again.
+                            if let Err(err) = self.close() {
+                                debug!("Failed to close the stream, cause: {:?}", err);
+                            }
+                            RetryError::Permanent(StreamError::Network(e))
+                        }
                     });
                 }
                 Ok(())
@@ -330,6 +342,8 @@ struct Backoff {
 }
 
 impl Backoff {
+    const MIN_INITIAL_DELAY: Duration = Duration::from_millis(1);
+
     /// Calls `op` until it succeeds, returns [`RetryError::Permanent`], or the timeout passes.
     fn retry<T, E>(self, op: impl FnMut() -> Result<T, RetryError<E>>) -> Result<T, RetryError<E>> {
         op.retry(self.delays(Instant::now()))
@@ -340,7 +354,8 @@ impl Backoff {
 
     fn delays(self, start: Instant) -> Delays {
         Delays {
-            current: self.initial_delay,
+            // A zero initial delay would never grow and retry without sleeping.
+            current: self.initial_delay.max(Self::MIN_INITIAL_DELAY),
             max: self.max_delay,
             start,
             timeout: self.timeout,
@@ -403,7 +418,7 @@ pub enum StreamError {
 
 #[cfg(test)]
 mod tests {
-    use super::{Connect, ConnectionSettings, Reconnect, Stream};
+    use super::{Connect, ConnectionSettings, Stream};
     use super::{Duration, ToSocketAddrs, io};
     use std::collections::VecDeque;
     use std::convert::From;
@@ -495,7 +510,7 @@ mod tests {
             ..Default::default()
         };
         let mut ret = Stream::<String, TestStream>::connect(addr, settings).unwrap();
-        ret.reconnect().unwrap();
+        ret.reconnect_within(Duration::MAX).unwrap();
     }
 
     #[test]
@@ -832,6 +847,18 @@ mod tests {
         }
 
         #[test]
+        fn zero_initial_delay_still_grows() {
+            let b = Backoff {
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::from_secs(1),
+                timeout: Duration::from_secs(3600),
+            };
+            let delays: Vec<_> = b.delays(Instant::now()).take(20).collect();
+            assert!(delays.iter().all(|d| !d.is_zero()));
+            assert!(delays.last().unwrap() > &Duration::from_millis(100));
+        }
+
+        #[test]
         fn delays_grow_by_1_5x_with_0_5_randomization_up_to_the_max() {
             let b = Backoff {
                 initial_delay: Duration::from_millis(100),
@@ -850,5 +877,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reconnect_within_stops_at_the_limit() {
+        use super::*;
+
+        #[derive(Debug)]
+        struct Refuse;
+        impl Connect<Refuse> for Refuse {
+            fn connect<A>(_addr: A, _s: ConnectionSettings) -> io::Result<Refuse>
+            where
+                A: ToSocketAddrs + Clone,
+            {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            }
+            fn close(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let settings = ConnectionSettings {
+            connect_retry_initial_delay: Duration::from_millis(1),
+            connect_retry_max_delay: Duration::from_millis(10),
+            connect_retry_timeout: Duration::from_secs(60),
+            ..Default::default()
+        };
+        let mut stream = Stream {
+            addr: "addr".to_string(),
+            stream: Refuse,
+            settings,
+            should_reconnect: true,
+        };
+        let start = Instant::now();
+        assert!(stream.reconnect_within(Duration::from_millis(50)).is_err());
+        // Stops around 50ms instead of the 60s connect retry timeout.
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
