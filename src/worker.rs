@@ -5,6 +5,8 @@ use log::{error, info, trace, warn};
 use std::fmt::Debug;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,6 +20,7 @@ impl Worker {
         addr: A,
         conn_settings: ConnectionSettings,
         receiver: Receiver<Message>,
+        pending: Arc<AtomicUsize>,
         flush_period: Duration,
         flush_size: usize,
         recovery_settings: RecoverySettings,
@@ -31,6 +34,7 @@ impl Worker {
             start_worker(
                 &mut stream,
                 receiver,
+                &pending,
                 flush_period,
                 flush_size,
                 recovery_settings,
@@ -59,9 +63,12 @@ pub enum Message {
     Terminating(Sender<()>),
 }
 
+/// `pending` counts the records sent to the channel and not yet received; the worker
+/// decrements it on each record it receives.
 fn start_worker<S: WriteRead>(
     stream: S,
     receiver: Receiver<Message>,
+    pending: &AtomicUsize,
     flush_period: Duration,
     flush_size: usize,
     recovery_settings: RecoverySettings,
@@ -71,11 +78,16 @@ fn start_worker<S: WriteRead>(
 
     loop {
         match receiver.recv_timeout(flush_period) {
-            Ok(msg) => match handle_message(msg, &now, flush_period, flush_size, &mut queue) {
-                HandleResult::Queued => (),
-                HandleResult::Flushed => now = Instant::now(),
-                HandleResult::Terminated => break,
-            },
+            Ok(msg) => {
+                if matches!(msg, Message::Queuing(..)) {
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                }
+                match handle_message(msg, &now, flush_period, flush_size, &mut queue) {
+                    HandleResult::Queued => (),
+                    HandleResult::Flushed => now = Instant::now(),
+                    HandleResult::Terminated => break,
+                }
+            }
             Err(RecvTimeoutError::Timeout) => {
                 trace!("Start force flush messages");
                 queue.flush(Some(flush_size));
@@ -160,6 +172,7 @@ mod tests {
             addr,
             settings,
             receiver,
+            Arc::new(AtomicUsize::new(0)),
             Duration::from_millis(1),
             1,
             RecoverySettings::default(),
@@ -240,6 +253,7 @@ mod tests {
             start_worker(
                 WR,
                 receiver,
+                &AtomicUsize::new(0),
                 Duration::from_nanos(1),
                 1,
                 RecoverySettings::default(),
@@ -259,6 +273,7 @@ mod tests {
             start_worker(
                 WR,
                 receiver,
+                &AtomicUsize::new(0),
                 Duration::from_millis(1),
                 1,
                 RecoverySettings::default(),

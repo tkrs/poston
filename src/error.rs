@@ -20,4 +20,8 @@ pub enum ClientError {
     /// is reached, so the record is not queued.
     #[error("the queue is full; the record is not queued")]
     QueueFull,
+    /// [`Client::terminate`](crate::Client::terminate) was already called, so the record
+    /// is not queued.
+    #[error("the client is terminated; the record is not queued")]
+    Terminated,
 }

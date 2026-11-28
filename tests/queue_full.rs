@@ -30,61 +30,71 @@ fn silent_server() -> String {
     addr
 }
 
-#[test]
-fn send_returns_queue_full_when_the_channel_is_full() {
-    let addr = silent_server();
-    let short = Duration::from_millis(500);
-    let settings = Settings {
+fn settings(max_queued_entries: Option<usize>) -> Settings {
+    // The worker blocks for up to 1.5s waiting for an ack that never comes.
+    let wait = Duration::from_millis(1500);
+    let mut recovery = RecoverySettings::new(RecoveryMode::Discard);
+    if let Some(n) = max_queued_entries {
+        recovery = recovery.with_max_queued_entries(n);
+    }
+    Settings {
         flush_period: Duration::from_millis(10),
         read_timeout: Duration::from_millis(50),
-        read_retry_timeout: short,
-        write_retry_timeout: short,
-        connection_retry_timeout: short,
-        recovery_settings: RecoverySettings::new(RecoveryMode::Discard).with_max_queued_entries(2),
+        read_retry_timeout: wait,
+        write_retry_timeout: wait,
+        connection_retry_timeout: wait,
+        recovery_settings: recovery,
         ..Default::default()
-    };
-    let pool = WorkerPool::with_settings(&addr, &settings).expect("connect");
-
-    // The worker takes the first record and then blocks waiting for the ack, so the
-    // channel (capacity 2) fills up.
-    let mut queue_full = None;
-    for seq in 0..20 {
-        match pool.send("it.a".to_string(), &Rec { seq }, SystemTime::now()) {
-            Ok(()) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                queue_full = Some((seq, e));
-                break;
-            }
-        }
     }
-    let (seq, err) = queue_full.expect("send should return an error once the channel is full");
-    assert!(matches!(err, ClientError::QueueFull), "got {:?}", err);
-    assert!(
-        seq >= 2,
-        "the channel should hold 2 records first, failed at {}",
-        seq
-    );
+}
 
-    // Terminating still works while the channel is full: it waits for space.
+fn send(pool: &WorkerPool, seq: u32) -> Result<(), ClientError> {
+    pool.send("it.a".to_string(), &Rec { seq }, SystemTime::now())
+}
+
+#[test]
+fn send_returns_queue_full_when_the_channel_is_full() {
+    let pool = WorkerPool::with_settings(&silent_server(), &settings(Some(2))).expect("connect");
+
+    // The worker takes the first record, flushes it, and blocks waiting for the ack.
+    send(&pool, 0).expect("first send");
+    thread::sleep(Duration::from_millis(300));
+
+    // Meanwhile the channel holds 2 records, and the 3rd is refused.
+    send(&pool, 1).expect("1st record in the channel");
+    send(&pool, 2).expect("2nd record in the channel");
+    let err = send(&pool, 3).expect_err("the channel is full");
+    assert!(matches!(err, ClientError::QueueFull), "got {:?}", err);
+
+    // Terminating does not wait for the channel to have room.
     pool.terminate().expect("terminate");
 }
 
 #[test]
+fn send_always_returns_queue_full_with_a_zero_limit() {
+    let pool = WorkerPool::with_settings(&silent_server(), &settings(Some(0))).expect("connect");
+    for seq in 0..10 {
+        let err = send(&pool, seq).expect_err("a zero limit refuses every record");
+        assert!(matches!(err, ClientError::QueueFull), "got {:?}", err);
+    }
+    pool.terminate().expect("terminate");
+}
+
+#[test]
+fn send_after_terminate_returns_terminated() {
+    let pool = WorkerPool::with_settings(&silent_server(), &settings(None)).expect("connect");
+    pool.terminate().expect("terminate");
+    let err = send(&pool, 0).expect_err("terminated");
+    assert!(matches!(err, ClientError::Terminated), "got {:?}", err);
+}
+
+#[test]
 fn send_does_not_fail_without_a_queue_limit() {
-    let addr = silent_server();
-    let short = Duration::from_millis(200);
-    let settings = Settings {
-        flush_period: Duration::from_millis(10),
-        read_timeout: Duration::from_millis(50),
-        read_retry_timeout: short,
-        write_retry_timeout: short,
-        connection_retry_timeout: short,
-        ..Default::default()
-    };
-    let pool = WorkerPool::with_settings(&addr, &settings).expect("connect");
-    for seq in 0..100 {
-        pool.send("it.a".to_string(), &Rec { seq }, SystemTime::now())
-            .expect("an unbounded channel never fills up");
+    let pool = WorkerPool::with_settings(&silent_server(), &settings(None)).expect("connect");
+    send(&pool, 0).expect("first send");
+    thread::sleep(Duration::from_millis(300));
+    for seq in 1..100 {
+        send(&pool, seq).expect("an unbounded channel never fills up");
     }
     pool.terminate().expect("terminate");
 }

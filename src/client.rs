@@ -3,13 +3,14 @@ use crate::connect;
 use crate::error::ClientError;
 use crate::queue::RecoverySettings;
 use crate::worker::{Message, Worker};
-use crossbeam_channel::{Sender, TrySendError, bounded, unbounded};
+use crossbeam_channel::{Sender, bounded, unbounded};
 use log::{debug, error, info};
 use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub trait Client {
@@ -22,7 +23,8 @@ pub trait Client {
     ///
     /// With [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries),
     /// this returns [`ClientError::QueueFull`] without blocking when the channel to the
-    /// worker is full, and the record is not queued.
+    /// worker is full, and the record is not queued. After [`Client::terminate`], this
+    /// returns [`ClientError::Terminated`].
     fn send<A>(&self, tag: String, a: &A, timestamp: SystemTime) -> Result<(), ClientError>
     where
         A: Serialize;
@@ -32,6 +34,10 @@ pub trait Client {
 pub struct WorkerPool {
     worker: Worker,
     sender: Sender<Message>,
+    /// Records sent to the channel and not yet received by the worker.
+    pending: Arc<AtomicUsize>,
+    /// Limit of `pending`; `send` returns `QueueFull` when it is reached.
+    max_pending: Option<usize>,
     terminated: AtomicBool,
 }
 
@@ -46,10 +52,10 @@ impl WorkerPool {
     where
         A: ToSocketAddrs + Clone + Debug + Send + 'static,
     {
-        let (sender, receiver) = match settings.recovery_settings.max_queued_entries() {
-            Some(capacity) => bounded(capacity),
-            None => unbounded(),
-        };
+        // The channel itself is unbounded (a bounded one would allocate its whole capacity
+        // up front); the queue limit is enforced with the `pending` counter instead.
+        let (sender, receiver) = unbounded();
+        let pending = Arc::new(AtomicUsize::new(0));
 
         info!("Worker creating...");
 
@@ -70,6 +76,7 @@ impl WorkerPool {
             addr.clone(),
             conn_settings,
             receiver,
+            pending.clone(),
             settings.flush_period,
             settings.max_flush_entries,
             settings.recovery_settings,
@@ -78,6 +85,8 @@ impl WorkerPool {
         Ok(Self {
             worker,
             sender,
+            pending,
+            max_pending: settings.recovery_settings.max_queued_entries(),
             terminated: AtomicBool::new(false),
         })
     }
@@ -90,18 +99,21 @@ impl Client for WorkerPool {
     {
         if self.terminated.load(Ordering::Acquire) {
             debug!("Worker does already closed.");
-            return Ok(());
+            return Err(ClientError::Terminated);
         }
 
         let buf = a.pack().map_err(ClientError::Buffer)?;
 
+        let pending = self.pending.fetch_add(1, Ordering::AcqRel);
+        if self.max_pending.is_some_and(|max| pending >= max) {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return Err(ClientError::QueueFull);
+        }
         self.sender
-            .try_send(Message::Queuing(tag, timestamp, buf))
-            .map_err(|e| match e {
-                TrySendError::Full(_) => ClientError::QueueFull,
-                TrySendError::Disconnected(msg) => {
-                    ClientError::SendChannel(crossbeam_channel::SendError(msg))
-                }
+            .send(Message::Queuing(tag, timestamp, buf))
+            .map_err(|e| {
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                ClientError::SendChannel(e)
             })
     }
 

@@ -138,13 +138,15 @@ impl RecoverySettings {
     /// is also logged on shutdown. Without this setting, entries are kept without limit.
     ///
     /// Entries sent by [`Client::send`](crate::Client::send) first go through a channel
-    /// to the worker, which is also limited to `max_queued_entries` entries. While the
-    /// worker is blocked in a write, read, or reconnect retry, the channel fills up; then
-    /// `send` returns [`ClientError::QueueFull`](crate::ClientError::QueueFull) and the
-    /// record is not queued. So up to twice `max_queued_entries` entries are held in total.
-    /// Without this setting, the channel is unbounded too.
+    /// to the worker, which is also limited to `max_queued_entries` entries. The worker
+    /// takes entries from it only between sends, so while it waits for an ack or retries
+    /// a write, read, or reconnect, the channel fills up; then `send` returns
+    /// [`ClientError::QueueFull`](crate::ClientError::QueueFull) and the record is not
+    /// queued. Choose a limit that covers the entries arriving during such waits. Up to
+    /// twice `max_queued_entries` entries are held in total. Without this setting, the
+    /// channel is unbounded too.
     ///
-    /// `0` discards every entry.
+    /// With `0`, every `send` returns `QueueFull`.
     pub fn with_max_queued_entries(mut self, max_queued_entries: usize) -> Self {
         self.max_queued_entries = Some(max_queued_entries);
         self
