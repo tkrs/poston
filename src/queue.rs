@@ -174,7 +174,8 @@ impl<S: WriteRead> QueueHandler<S> {
         let recovery_mode = self.recovery_settings.recovery_mode;
         let mut newly_failed = Vec::new();
 
-        for emitter in emitters {
+        let mut emitters = emitters.into_iter();
+        while let Some(emitter) = emitters.next() {
             if let Err(err) = emitter.emit(&mut self.flusher) {
                 if should_retry(recovery_mode, &err) {
                     warn!(
@@ -184,6 +185,19 @@ impl<S: WriteRead> QueueHandler<S> {
                         err
                     );
                     newly_failed.push(emitter);
+                    // Stop here and keep the remaining emitters for the next attempt.
+                    // Sending them now could deliver newer records before the failed ones
+                    // once the connection recovers, and each attempt may block until the
+                    // retry timeout while fluentd is unreachable.
+                    let remaining = emitters.len();
+                    if remaining > 0 {
+                        warn!(
+                            "{} remaining chunks are postponed to the next attempt",
+                            remaining
+                        );
+                        newly_failed.extend(emitters.by_ref());
+                    }
+                    break;
                 } else {
                     error!(
                         "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
@@ -195,7 +209,8 @@ impl<S: WriteRead> QueueHandler<S> {
             }
         }
 
-        // Emitters that failed in this round are older than the ones still waiting.
+        // Emitters that failed or were postponed in this round are older than the ones
+        // still waiting.
         for emitter in newly_failed.into_iter().rev() {
             self.push_failed_front(emitter);
         }
@@ -673,5 +688,54 @@ mod tests {
         assert!(!should_retry(RecoveryMode::Enqueue, &buffer_err()));
         assert!(!should_retry(RecoveryMode::Discard, &stream_err()));
         assert!(!should_retry(RecoveryMode::Discard, &buffer_err()));
+    }
+
+    #[test]
+    fn test_flush_stops_after_a_failure_to_keep_order() {
+        struct FailFirst {
+            calls: usize,
+            sent: Vec<u8>,
+        }
+        impl WriteRead for &mut FailFirst {
+            fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Err(StreamError::AckUnmatched("x".into(), "y".into()))
+                } else {
+                    // buf = [0x93, 0xa1, tag, ...] for one-character tags.
+                    self.sent.push(buf[2]);
+                    Ok(())
+                }
+            }
+        }
+
+        let mut w = FailFirst {
+            calls: 0,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        queue.push("a".to_string(), now, vec![0xc0]);
+        queue.push("b".to_string(), now, vec![0xc0]);
+        queue.push("a".to_string(), now, vec![0xc0]);
+
+        // "a" fails; "b" must not be sent in the same flush.
+        queue.flush(None);
+        assert_eq!(queue.flusher.calls, 1);
+        assert!(queue.flusher.sent.is_empty());
+        assert_eq!(
+            queue
+                .failed_emitters
+                .iter()
+                .map(|e| (e.tag().to_string(), e.len()))
+                .collect::<Vec<_>>(),
+            vec![("a".to_string(), 2), ("b".to_string(), 1)]
+        );
+
+        // A newer "a" arrives; it must be sent after the retried chunks.
+        queue.push("a".to_string(), now, vec![0xc0]);
+        queue.flush(None);
+        assert_eq!(queue.flusher.sent, vec![b'a', b'b', b'a']);
+        assert_eq!(queue.len(), 0);
     }
 }
