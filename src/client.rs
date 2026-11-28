@@ -3,7 +3,7 @@ use crate::connect;
 use crate::error::ClientError;
 use crate::queue::RecoverySettings;
 use crate::worker::{Message, Worker};
-use crossbeam_channel::{Sender, bounded, unbounded};
+use crossbeam_channel::{Sender, TrySendError, bounded, unbounded};
 use log::{debug, error, info};
 use serde::Serialize;
 use std::fmt::Debug;
@@ -18,9 +18,11 @@ pub trait Client {
     /// Records are sent asynchronously by a worker thread, so returning `Ok` does not mean
     /// that the record has been delivered. It may still be discarded later, for example when
     /// sending fails in [`RecoveryMode::Discard`](crate::RecoveryMode::Discard) or when the
-    /// queue limit set by
-    /// [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries)
-    /// is reached. Such losses are reported only in the logs.
+    /// worker's queue is full. Such losses are reported only in the logs.
+    ///
+    /// With [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries),
+    /// this returns [`ClientError::QueueFull`] without blocking when the channel to the
+    /// worker is full, and the record is not queued.
     fn send<A>(&self, tag: String, a: &A, timestamp: SystemTime) -> Result<(), ClientError>
     where
         A: Serialize;
@@ -44,7 +46,10 @@ impl WorkerPool {
     where
         A: ToSocketAddrs + Clone + Debug + Send + 'static,
     {
-        let (sender, receiver) = unbounded();
+        let (sender, receiver) = match settings.recovery_settings.max_queued_entries() {
+            Some(capacity) => bounded(capacity),
+            None => unbounded(),
+        };
 
         info!("Worker creating...");
 
@@ -91,9 +96,13 @@ impl Client for WorkerPool {
         let buf = a.pack().map_err(ClientError::Buffer)?;
 
         self.sender
-            .send(Message::Queuing(tag, timestamp, buf))
-            .map_err(ClientError::SendChannel)?;
-        Ok(())
+            .try_send(Message::Queuing(tag, timestamp, buf))
+            .map_err(|e| match e {
+                TrySendError::Full(_) => ClientError::QueueFull,
+                TrySendError::Disconnected(msg) => {
+                    ClientError::SendChannel(crossbeam_channel::SendError(msg))
+                }
+            })
     }
 
     fn terminate(&self) -> Result<(), ClientError> {
@@ -108,7 +117,7 @@ impl Client for WorkerPool {
         self.sender
             .send(Message::Terminating(sender))
             .map_err(ClientError::SendChannel)?;
-        receiver.recv().map_err(ClientError::RecieveChannel)?;
+        receiver.recv().map_err(ClientError::ReceiveChannel)?;
 
         Ok(())
     }
@@ -150,11 +159,6 @@ pub struct Settings {
     pub read_retry_max_delay: Duration,
     pub read_retry_timeout: Duration,
 
-    #[deprecated(
-        since = "1.2.0",
-        note = "use `recovery_settings` instead, it has no effect"
-    )]
-    pub does_recover: bool,
     pub recovery_settings: RecoverySettings,
 }
 
@@ -174,8 +178,6 @@ impl Default for Settings {
             read_retry_timeout: Duration::from_secs(10),
             write_timeout: Duration::from_secs(1),
             read_timeout: Duration::from_secs(1),
-            #[allow(deprecated)]
-            does_recover: false,
             recovery_settings: RecoverySettings::default(),
         }
     }
