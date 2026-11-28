@@ -180,17 +180,12 @@ where
                     debug!("Failed to read response, chunk: {}, cause: {:?}", chunk, e);
                     use io::ErrorKind::*;
                     return Err(match e.kind() {
+                        // The reply may still come; keep reading.
                         WouldBlock | TimedOut => RetryError::Transient(StreamError::Network(e)),
-                        UnexpectedEof | BrokenPipe | ConnectionAborted | ConnectionRefused
-                        | ConnectionReset => {
-                            if let Err(err) = self.close() {
-                                debug!("Failed to close the stream, cause: {:?}", err);
-                            }
-                            RetryError::Permanent(StreamError::Network(e))
-                        }
+                        // EOF, reset, or anything else: the connection is unusable, or part of
+                        // the reply may be left in the socket. Reconnect before the chunk is
+                        // written again.
                         _ => {
-                            // Part of the reply may be left in the socket; reconnect before
-                            // the chunk is written again.
                             if let Err(err) = self.close() {
                                 debug!("Failed to close the stream, cause: {:?}", err);
                             }

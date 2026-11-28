@@ -28,8 +28,11 @@ fn failed_chunks_are_retried_after_an_outage() {
         connection_retry_timeout: retry,
         write_retry_timeout: retry,
         read_retry_timeout: retry,
+        // A short retry interval, so that the retried chunks are sent well before shutdown
+        // instead of depending on the 1s-10s default.
         recovery_settings: RecoverySettings::new(RecoveryMode::Enqueue)
-            .with_max_queued_entries(10_000),
+            .with_max_queued_entries(10_000)
+            .with_retry_interval(Duration::from_millis(100), Duration::from_millis(500)),
         ..Default::default()
     };
     let pool = WorkerPool::with_settings(&proxy.addr(), &settings).expect("connect to proxy");
