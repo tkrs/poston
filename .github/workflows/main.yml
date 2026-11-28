@@ -39,6 +39,8 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
           RUST_LOG: "debug"
+          # Integration tests in tests/ talk to the fluentd service above.
+          FLUENTD_ADDR: "127.0.0.1:24224"
       - run: cargo build --workspace --verbose
   lint:
     name: Lint
