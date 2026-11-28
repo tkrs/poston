@@ -83,20 +83,33 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
     }
 
     fn flush(&mut self, size: Option<usize>) {
-        if self.messages.is_empty() {
+        if self.messages.is_empty() && self.failed_emitters.is_empty() {
             return;
         }
 
-        let mut emitters = self.grouped_emitters(size);
+        // Re-emit previously failed emitters first to keep delivery order,
+        // counting their entries against `size`.
+        let mut emitters = Vec::new();
+        let mut budget = size.unwrap_or(usize::MAX);
+        while let Some(emitter) = self.failed_emitters.front() {
+            // Always take at least one so that an emitter larger than `size` is not stuck.
+            if emitter.len() > budget && !emitters.is_empty() {
+                break;
+            }
+            budget = budget.saturating_sub(emitter.len());
+            emitters.extend(self.failed_emitters.pop_front());
+        }
 
-        // If there are any failed emitters, we need to re-emit them
-        if !self.failed_emitters.is_empty() {
-            emitters.extend(self.failed_emitters.drain(..));
+        // New messages are taken only after all failed emitters have been taken,
+        // otherwise newer records would overtake older ones.
+        if self.failed_emitters.is_empty() {
+            emitters.extend(self.grouped_emitters(size.map(|_| budget)));
         }
 
         let recovery_mode = &self.recovery_settings.recovery_mode;
+        let mut newly_failed = Vec::new();
 
-        for emitter in emitters.iter_mut() {
+        for emitter in emitters {
             if let Err(err) = emitter.emit(&mut self.flusher) {
                 match recovery_mode {
                     RecoveryMode::Discard => {
@@ -110,10 +123,15 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
                             "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
                             emitter.tag(), emitter.chunk_id(), err
                         );
-                        self.failed_emitters.push_back(emitter.clone());
+                        newly_failed.push(emitter);
                     }
                 }
             }
+        }
+
+        // Emitters that failed in this round are older than the ones still waiting.
+        for emitter in newly_failed.into_iter().rev() {
+            self.failed_emitters.push_front(emitter);
         }
     }
 
@@ -294,5 +312,130 @@ mod tests {
                 ("c".to_string(), vec![(now, vec![4u8, 5u8])]),
             ]
         );
+    }
+
+    #[test]
+    fn test_flush_retries_failed_emitters_without_new_messages() {
+        struct W {
+            fail: bool,
+            sent: usize,
+        }
+        impl WriteRead for &mut W {
+            fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+                if self.fail {
+                    Err(StreamError::AckUmatched("x".into(), "y".into()))
+                } else {
+                    self.sent += 1;
+                    Ok(())
+                }
+            }
+        }
+
+        let mut w = W {
+            fail: true,
+            sent: 0,
+        };
+        {
+            let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+            let now = SystemTime::now();
+            queue.push("a".to_string(), now, vec![0u8]);
+            queue.push("b".to_string(), now, vec![1u8]);
+
+            queue.flush(None);
+            assert!(queue.messages.is_empty());
+            assert_eq!(queue.failed_emitters.len(), 2);
+
+            queue.flusher.fail = false;
+            // No new messages, but failed emitters must still be retried.
+            queue.flush(None);
+            assert_eq!(queue.len(), 0);
+        }
+        assert_eq!(w.sent, 2);
+    }
+
+    struct Recorder {
+        fail: bool,
+        sent: Vec<usize>,
+    }
+    impl WriteRead for &mut Recorder {
+        fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+            if self.fail {
+                Err(StreamError::AckUmatched("x".into(), "y".into()))
+            } else {
+                // buf = [0x93, tag("a"), array_len(n), ...]; n < 16 in these tests.
+                self.sent.push((buf[3] & 0x0f) as usize);
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn test_flush_failed_emitters_respect_size_and_order() {
+        let mut w = Recorder {
+            fail: true,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+
+        // Three failed chunks of tag "a": sizes 2, 2, 1 (in this order).
+        for n in [2, 2, 1] {
+            for _ in 0..n {
+                queue.push("a".to_string(), now, vec![0xc0]);
+            }
+            queue.flush(None);
+        }
+        assert_eq!(
+            queue
+                .failed_emitters
+                .iter()
+                .map(|e| e.len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 1]
+        );
+
+        // A new message arrives while fluentd is still down.
+        queue.push("a".to_string(), now, vec![0xc0]);
+        queue.flush(Some(3));
+        // Only the first failed chunk fits in the budget; order must be kept.
+        assert_eq!(
+            queue
+                .failed_emitters
+                .iter()
+                .map(|e| e.len())
+                .collect::<Vec<_>>(),
+            vec![2, 2, 1]
+        );
+        assert_eq!(queue.messages.len(), 1);
+
+        queue.flusher.fail = false;
+        queue.flush(Some(3));
+        // 2 fits, the next 2 would exceed the remaining budget of 1.
+        assert_eq!(queue.flusher.sent, vec![2]);
+        queue.flush(Some(3));
+        // 2 + 1 = 3; the new message must wait until the next flush.
+        assert_eq!(queue.flusher.sent, vec![2, 2, 1]);
+        assert_eq!(queue.messages.len(), 1);
+        queue.flush(Some(3));
+        assert_eq!(queue.flusher.sent, vec![2, 2, 1, 1]);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_flush_takes_at_least_one_failed_emitter() {
+        let mut w = Recorder {
+            fail: true,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        for _ in 0..5 {
+            queue.push("a".to_string(), now, vec![0xc0]);
+        }
+        queue.flush(None);
+        queue.flusher.fail = false;
+        queue.flush(Some(2));
+        assert_eq!(queue.flusher.sent, vec![5]);
+        assert_eq!(queue.len(), 0);
     }
 }
