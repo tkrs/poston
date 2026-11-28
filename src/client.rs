@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -43,8 +43,11 @@ pub struct WorkerPool {
     /// `terminate` cannot put the terminating message ahead of a record that `send`
     /// reports as queued.
     terminated: RwLock<bool>,
-    /// Set once the first `terminate` has finished, so that later calls can wait for it.
-    terminate_done: (Mutex<bool>, Condvar),
+    /// A copy of `terminated` for the cheap check before serializing, without the lock.
+    terminated_hint: AtomicBool,
+    /// The outcome of the first `terminate` (`Some(true)` if it succeeded), set once it
+    /// has finished, so that later calls can wait for it and report the same outcome.
+    terminate_done: (Mutex<Option<bool>>, Condvar),
 }
 
 impl WorkerPool {
@@ -94,7 +97,8 @@ impl WorkerPool {
             pending,
             max_pending: settings.recovery_settings.max_queued_entries(),
             terminated: RwLock::new(false),
-            terminate_done: (Mutex::new(false), Condvar::new()),
+            terminated_hint: AtomicBool::new(false),
+            terminate_done: (Mutex::new(None), Condvar::new()),
         })
     }
 }
@@ -139,21 +143,25 @@ impl Client for WorkerPool {
             if *terminated {
                 drop(terminated);
                 info!("Worker does already terminated; waiting for it to finish.");
-                self.wait_for_termination();
-                return Ok(());
+                return if self.wait_for_termination() {
+                    Ok(())
+                } else {
+                    Err(ClientError::ReceiveChannel)
+                };
             }
             *terminated = true;
+            self.terminated_hint.store(true, Ordering::Release);
 
             info!("Sending terminate message to worker.");
             let (sender, receiver) = bounded::<()>(0);
             if self.sender.send(Message::Terminating(sender)).is_err() {
-                self.finish_termination();
+                self.finish_termination(false);
                 return Err(ClientError::SendChannel);
             }
             receiver
         };
         let result = receiver.recv().map_err(|_| ClientError::ReceiveChannel);
-        self.finish_termination();
+        self.finish_termination(result.is_ok());
         result
     }
 }
@@ -169,22 +177,24 @@ impl WorkerPool {
         }
     }
 
-    fn finish_termination(&self) {
+    fn finish_termination(&self, succeeded: bool) {
         let (done, cvar) = &self.terminate_done;
-        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(succeeded);
         cvar.notify_all();
     }
 
-    fn wait_for_termination(&self) {
+    /// Waits for the first `terminate` to finish, and returns whether it succeeded.
+    fn wait_for_termination(&self) -> bool {
         let (done, cvar) = &self.terminate_done;
         let done = done.lock().unwrap_or_else(|e| e.into_inner());
-        let _done = cvar
-            .wait_while(done, |done| !*done)
+        let done = cvar
+            .wait_while(done, |done| done.is_none())
             .unwrap_or_else(|e| e.into_inner());
+        done.unwrap_or(false)
     }
 
     fn is_terminated(&self) -> bool {
-        *self.terminated.read().unwrap_or_else(|e| e.into_inner())
+        self.terminated_hint.load(Ordering::Acquire)
     }
 
     fn queue_is_full(&self) -> bool {
