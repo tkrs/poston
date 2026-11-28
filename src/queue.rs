@@ -83,7 +83,7 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
     }
 
     fn flush(&mut self, size: Option<usize>) {
-        if self.messages.is_empty() {
+        if self.messages.is_empty() && self.failed_emitters.is_empty() {
             return;
         }
 
@@ -294,5 +294,44 @@ mod tests {
                 ("c".to_string(), vec![(now, vec![4u8, 5u8])]),
             ]
         );
+    }
+
+    #[test]
+    fn test_flush_retries_failed_emitters_without_new_messages() {
+        struct W {
+            fail: bool,
+            sent: usize,
+        }
+        impl WriteRead for &mut W {
+            fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+                if self.fail {
+                    Err(StreamError::AckUmatched("x".into(), "y".into()))
+                } else {
+                    self.sent += 1;
+                    Ok(())
+                }
+            }
+        }
+
+        let mut w = W {
+            fail: true,
+            sent: 0,
+        };
+        {
+            let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+            let now = SystemTime::now();
+            queue.push("a".to_string(), now, vec![0u8]);
+            queue.push("b".to_string(), now, vec![1u8]);
+
+            queue.flush(None);
+            assert!(queue.messages.is_empty());
+            assert_eq!(queue.failed_emitters.len(), 2);
+
+            queue.flusher.fail = false;
+            // No new messages, but failed emitters must still be retried.
+            queue.flush(None);
+            assert_eq!(queue.len(), 0);
+        }
+        assert_eq!(w.sent, 2);
     }
 }

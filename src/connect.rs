@@ -65,7 +65,10 @@ where
     }
 
     pub fn close(&mut self) -> io::Result<()> {
-        *self.should_reconnect.borrow_mut() = true;
+        if self.should_reconnect.replace(true) {
+            // Already closed; avoid shutting down the socket twice.
+            return Ok(());
+        }
         self.stream.borrow_mut().close()
     }
 
@@ -231,15 +234,15 @@ impl Connect<TcpStream> for TcpStream {
     where
         A: ToSocketAddrs + Clone + Debug,
     {
-        TcpStream::connect(addr).inspect(|s| {
-            s.set_nodelay(true).unwrap();
-            if !settings.read_timeout.is_zero() {
-                s.set_read_timeout(Some(settings.read_timeout)).unwrap();
-            }
-            if !settings.write_timeout.is_zero() {
-                s.set_write_timeout(Some(settings.write_timeout)).unwrap();
-            }
-        })
+        let s = TcpStream::connect(addr)?;
+        s.set_nodelay(true)?;
+        if !settings.read_timeout.is_zero() {
+            s.set_read_timeout(Some(settings.read_timeout))?;
+        }
+        if !settings.write_timeout.is_zero() {
+            s.set_write_timeout(Some(settings.write_timeout))?;
+        }
+        Ok(s)
     }
 
     fn close(&mut self) -> io::Result<()> {
@@ -467,5 +470,36 @@ mod tests {
         (&mut stream)
             .write_and_read(&[0x01], "ZmFlNWZjNjEtY2UwZC00NGE5LWI1ZTMtM2YzZjhiNTQ3ZmEw")
             .unwrap()
+    }
+
+    #[test]
+    fn close_twice_shuts_down_only_once() {
+        use std::sync::atomic::AtomicUsize;
+
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct CS;
+        impl Connect<CS> for CS {
+            fn connect<A>(_addr: A, _s: ConnectionSettings) -> io::Result<CS>
+            where
+                A: ToSocketAddrs + Clone,
+            {
+                Ok(CS)
+            }
+            fn close(&mut self) -> io::Result<()> {
+                if CLOSED.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::NotConnected))
+                }
+            }
+        }
+
+        let mut stream: Stream<String, CS> =
+            Stream::connect("addr".to_string(), ConnectionSettings::default()).unwrap();
+        stream.close().unwrap();
+        stream.close().unwrap();
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
     }
 }

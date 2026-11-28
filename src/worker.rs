@@ -34,9 +34,9 @@ impl Worker {
                 flush_size,
                 recovery_settings,
             );
-            stream
-                .close()
-                .unwrap_or_else(|e| panic!("Failed to shutdown the stream: {:?}", e));
+            if let Err(e) = stream.close() {
+                warn!("Failed to shutdown the stream: {:?}", e);
+            }
         })?;
 
         Ok(Self {
@@ -46,7 +46,9 @@ impl Worker {
 
     pub fn join_handler(&mut self) {
         if let Some(h) = self.handler.take() {
-            h.join().expect("Couldn't join on the associated thread");
+            if let Err(e) = h.join() {
+                error!("Couldn't join on the associated thread: {:?}", e);
+            }
         }
     }
 }
@@ -111,7 +113,9 @@ fn handle_message(
             info!("Received a terminating message");
             queue.flush(None);
             info!("Flushed, queue remaining: {}", queue.len());
-            sender.send(()).unwrap();
+            if let Err(e) = sender.send(()) {
+                warn!("Failed to notify termination: {:?}", e);
+            }
             HandleResult::Terminated
         }
     }

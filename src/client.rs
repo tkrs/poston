@@ -96,7 +96,9 @@ impl Client for WorkerPool {
         info!("Sending terminate message to worker.");
 
         let (sender, receiver) = bounded::<()>(0);
-        self.sender.send(Message::Terminating(sender)).unwrap();
+        self.sender
+            .send(Message::Terminating(sender))
+            .map_err(ClientError::SendChannel)?;
         receiver.recv().map_err(ClientError::RecieveChannel)?;
 
         Ok(())
@@ -105,7 +107,9 @@ impl Client for WorkerPool {
 
 impl Drop for WorkerPool {
     fn drop(&mut self) {
-        self.terminate().unwrap();
+        if let Err(e) = self.terminate() {
+            error!("Failed to terminate worker: {:?}", e);
+        }
         let wkr = &mut self.worker;
 
         info!("Shutting down worker.");
