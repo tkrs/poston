@@ -10,7 +10,7 @@ use poston::{Client, RecoveryMode, RecoverySettings, Settings, WorkerPool};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-const RECORDS: u32 = 500;
+const RECORDS: u32 = 750;
 
 #[test]
 fn failed_chunks_are_retried_after_an_outage() {
@@ -45,15 +45,17 @@ fn failed_chunks_are_retried_after_an_outage() {
             }
         });
 
-        // Cut the connection for a while in the middle of sending.
+        // Cut the connection for a while in the middle of sending. The outage is much longer
+        // than the 300ms retry timeouts, so that chunks reach the retry queue even on a slow
+        // runner.
         thread::sleep(Duration::from_millis(500));
         proxy.set_down();
-        thread::sleep(Duration::from_millis(1000));
+        thread::sleep(Duration::from_millis(1500));
         proxy.set_up();
     });
     // Give the worker time to send the chunks kept for retry before shutting down,
     // so that the result does not depend on a single shutdown flush.
-    thread::sleep(Duration::from_secs(1));
+    thread::sleep(Duration::from_secs(3));
     pool.terminate().expect("terminate");
 
     assert!(
