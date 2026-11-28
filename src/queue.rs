@@ -1,4 +1,4 @@
-use log::{error, info, warn};
+use log::{error, warn};
 use uuid::Uuid;
 
 use crate::connect::*;
@@ -13,8 +13,11 @@ const DISCARD_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 pub trait Queue {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>);
     fn flush(&mut self, size: Option<usize>);
-    /// Last flush before shutdown: tries to send every entry, even after a failure.
-    fn flush_on_shutdown(&mut self);
+    /// Last flush before shutdown: sends every entry in chunks of at most `size` entries.
+    ///
+    /// Unlike [`Queue::flush`], it keeps sending after a failure, unless fluentd seems
+    /// unreachable.
+    fn flush_on_shutdown(&mut self, size: usize);
     fn len(&self) -> usize;
 }
 
@@ -27,11 +30,22 @@ pub struct QueueHandler<S: WriteRead> {
     recovery_settings: RecoverySettings,
     /// New entries discarded by the queue limit since the last report.
     discarded: usize,
-    /// Whether new entries are being discarded because the queue is full.
-    /// Cleared only when a new entry is accepted again.
-    discarding: bool,
     /// When discarded entries were last reported.
     last_discard_report: Instant,
+    /// When the warning about the queue limit was last logged.
+    last_discard_warning: Option<Instant>,
+}
+
+/// What to do with the remaining chunks after one fails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OnFailure {
+    /// Normal flush: in Enqueue mode, stop at the first failure kept for retry,
+    /// so that newer records never overtake older ones.
+    KeepOrder,
+    /// Shutdown flush: keep sending, since entries left at shutdown are discarded anyway,
+    /// but stop on a network error, since fluentd then seems unreachable and each
+    /// attempt could block until the retry timeout.
+    StopIfUnreachable,
 }
 
 type Entries = Vec<(SystemTime, Vec<u8>)>;
@@ -62,8 +76,8 @@ impl RecoverySettings {
     /// When the limit is reached, newly received entries are discarded and entries
     /// already held (including those kept for retry) are kept. A warning is logged
     /// when entries start to be discarded, and the number of discarded entries is
-    /// logged at error level at most every 10 seconds, when entries are accepted
-    /// again, and on shutdown. Without this setting, entries are kept without limit.
+    /// logged at error level; each of them at most every 10 seconds, and the number
+    /// is also logged on shutdown. Without this setting, entries are kept without limit.
     ///
     /// This limit applies only to the worker's queue. Entries sent by
     /// [`Client::send`](crate::Client::send) first go through an unbounded channel,
@@ -84,6 +98,10 @@ pub enum RecoveryMode {
     Discard,
     /// Keep chunks that fail to be sent and retry them on the next flush.
     ///
+    /// Delivery is at least once: if a chunk is written but its ack is not received
+    /// (for example on a read timeout), the chunk is sent again, so fluentd may receive
+    /// the same records twice.
+    ///
     /// Chunks that fail to be packed are discarded, because retrying would fail the same way.
     Enqueue,
 }
@@ -97,8 +115,8 @@ impl<S: WriteRead> QueueHandler<S> {
             flusher,
             recovery_settings,
             discarded: 0,
-            discarding: false,
             last_discard_report: Instant::now(),
+            last_discard_warning: None,
         }
     }
 
@@ -160,11 +178,8 @@ impl<S: WriteRead> QueueHandler<S> {
             .collect()
     }
 
-    /// Emits pending entries, up to `size` entries.
-    ///
-    /// With `stop_on_failure`, stops at the first retryable failure and keeps the rest
-    /// for the next attempt, to keep delivery order.
-    fn emit_pending(&mut self, size: Option<usize>, stop_on_failure: bool) {
+    /// Emits pending entries, up to `size` entries, keeping delivery order.
+    fn emit_pending(&mut self, size: Option<usize>) {
         if self.messages.is_empty() && self.failed_emitters.is_empty() {
             return;
         }
@@ -188,49 +203,58 @@ impl<S: WriteRead> QueueHandler<S> {
             emitters.extend(self.grouped_emitters(size.map(|_| budget)));
         }
 
+        self.emit(emitters, OnFailure::KeepOrder);
+    }
+
+    /// Emits `emitters` in order. Emitters that fail and are kept for retry, and those
+    /// not attempted, are put back to the front of the retry queue in order.
+    fn emit(&mut self, emitters: Vec<Emitter>, on_failure: OnFailure) {
         let recovery_mode = self.recovery_settings.recovery_mode;
         let mut newly_failed = Vec::new();
 
         let mut emitters = emitters.into_iter();
         while let Some(emitter) = emitters.next() {
-            if let Err(err) = emitter.emit(&mut self.flusher) {
-                if should_retry(recovery_mode, &err) {
+            let Err(err) = emitter.emit(&mut self.flusher) else {
+                continue;
+            };
+            let unreachable = is_network_error(&err);
+            let retried = should_retry(recovery_mode, &err);
+            if retried {
+                warn!(
+                    "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
+                    emitter.tag(),
+                    emitter.chunk_id(),
+                    err
+                );
+                newly_failed.push(emitter);
+            } else {
+                error!(
+                    "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
+                    emitter.tag(),
+                    emitter.chunk_id(),
+                    err
+                );
+            }
+
+            let stop = match on_failure {
+                OnFailure::KeepOrder => retried,
+                OnFailure::StopIfUnreachable => unreachable,
+            };
+            if stop {
+                let remaining = emitters.len();
+                if remaining > 0 {
                     warn!(
-                        "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
-                        emitter.tag(),
-                        emitter.chunk_id(),
-                        err
+                        "{} remaining chunks are not sent in this attempt",
+                        remaining
                     );
-                    newly_failed.push(emitter);
-                    if !stop_on_failure {
-                        continue;
-                    }
-                    // Stop here and keep the remaining emitters for the next attempt.
-                    // Sending them now could deliver newer records before the failed ones
-                    // once the connection recovers, and each attempt may block until the
-                    // retry timeout while fluentd is unreachable.
-                    let remaining = emitters.len();
-                    if remaining > 0 {
-                        warn!(
-                            "{} remaining chunks are postponed to the next attempt",
-                            remaining
-                        );
-                        newly_failed.extend(emitters.by_ref());
-                    }
-                    break;
-                } else {
-                    error!(
-                        "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
-                        emitter.tag(),
-                        emitter.chunk_id(),
-                        err
-                    );
+                    newly_failed.extend(emitters.by_ref());
                 }
+                break;
             }
         }
 
-        // Emitters that failed or were postponed in this round are older than the ones
-        // still waiting.
+        // Emitters that failed or were not attempted in this round are older than
+        // the ones still waiting.
         for emitter in newly_failed.into_iter().rev() {
             self.push_failed_front(emitter);
         }
@@ -241,8 +265,11 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>) {
         // Flushing never increases the number of held entries, so checking here is enough.
         if self.is_full() {
-            if !self.discarding {
-                self.discarding = true;
+            if self
+                .last_discard_warning
+                .is_none_or(|t| t.elapsed() >= DISCARD_REPORT_INTERVAL)
+            {
+                self.last_discard_warning = Some(Instant::now());
                 warn!(
                     "Queue reached the limit ({}); new entries are discarded",
                     self.recovery_settings
@@ -253,23 +280,26 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
             self.discarded += 1;
             return;
         }
-        if self.discarding {
-            self.discarding = false;
-            self.report_discarded(true);
-            info!("Queue is below the limit again; new entries are accepted");
-        }
         self.messages.push_back(Message { tag, tm, raw: msg });
     }
 
     fn flush(&mut self, size: Option<usize>) {
-        self.emit_pending(size, true);
+        self.emit_pending(size);
         self.report_discarded(false);
     }
 
-    fn flush_on_shutdown(&mut self) {
-        // Entries left here are discarded anyway, so delivering as many as possible
-        // matters more than keeping the order.
-        self.emit_pending(None, false);
+    fn flush_on_shutdown(&mut self, size: usize) {
+        // Failed emitters first, then pending messages in chunks of at most `size` entries,
+        // so that a backlog is not packed into one huge chunk.
+        let size = size.max(1);
+        let mut emitters = Vec::new();
+        while let Some(emitter) = self.pop_failed() {
+            emitters.push(emitter);
+        }
+        while !self.messages.is_empty() {
+            emitters.extend(self.grouped_emitters(Some(size)));
+        }
+        self.emit(emitters, OnFailure::StopIfUnreachable);
         self.report_discarded(true);
     }
 
@@ -282,6 +312,11 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 ///
 /// Errors from packing the chunk are not retried, because retrying would fail the same way
 /// and the chunk would hold its place in the queue forever.
+/// Whether `err` means that fluentd could not be reached (connect, write, or read failed).
+fn is_network_error(err: &EmitterError) -> bool {
+    matches!(err, EmitterError::Stream(StreamError::Network(_)))
+}
+
 fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
     match (mode, err) {
         (RecoveryMode::Discard, _) => false,
@@ -596,7 +631,6 @@ mod tests {
             queue.push("a".to_string(), now, vec![0xc0]);
         }
         assert_eq!(queue.discarded, 2);
-        assert!(queue.discarding);
         assert_eq!(queue.len(), 4);
 
         queue.flush(None);
@@ -604,8 +638,6 @@ mod tests {
             queue.discarded, 2,
             "not reported until the interval has passed"
         );
-        // Still full, so the warning is not repeated after the flush.
-        assert!(queue.discarding);
         assert_eq!(
             queue
                 .failed_emitters
@@ -620,11 +652,11 @@ mod tests {
         assert_eq!(queue.flusher.sent, vec![3, 1]);
         assert_eq!(queue.len(), 0);
 
-        // Accepting a new entry clears the discarding state and reports the discarded entries.
+        // A new entry is accepted again; the discarded entries are reported on shutdown.
         queue.push("a".to_string(), now, vec![0xc0]);
-        assert!(!queue.discarding);
-        assert_eq!(queue.discarded, 0);
         assert_eq!(queue.len(), 1);
+        queue.flush_on_shutdown(100);
+        assert_eq!(queue.discarded, 0);
     }
 
     #[test]
@@ -799,9 +831,51 @@ mod tests {
             queue.push(tag.to_string(), now, vec![0xc0]);
         }
 
-        queue.flush_on_shutdown();
+        queue.flush_on_shutdown(100);
         // "a" fails, but "b" and "c" are still sent.
         assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_splits_backlog_into_chunks() {
+        let mut w = Recorder {
+            fail: false,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        for _ in 0..5 {
+            queue.push("a".to_string(), now, vec![0xc0]);
+        }
+        queue.flush_on_shutdown(2);
+        assert_eq!(queue.flusher.sent, vec![2, 2, 1]);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_stops_when_unreachable() {
+        struct Down {
+            calls: usize,
+        }
+        impl WriteRead for &mut Down {
+            fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+                self.calls += 1;
+                Err(StreamError::Network(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                )))
+            }
+        }
+
+        let mut w = Down { calls: 0 };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        for tag in ["a", "b", "c"] {
+            queue.push(tag.to_string(), now, vec![0xc0]);
+        }
+        queue.flush_on_shutdown(100);
+        // Only the first chunk is attempted; the rest are left (and reported as discarded).
+        assert_eq!(queue.flusher.calls, 1);
+        assert_eq!(queue.len(), 3);
     }
 }

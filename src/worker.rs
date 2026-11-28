@@ -83,7 +83,7 @@ fn start_worker<S: WriteRead>(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 warn!("Channel disconnected without a terminating message");
-                queue.flush_on_shutdown();
+                queue.flush_on_shutdown(flush_size);
                 log_remaining(&queue);
                 break;
             }
@@ -118,7 +118,7 @@ fn handle_message(
         }
         Message::Terminating(sender) => {
             info!("Received a terminating message");
-            queue.flush_on_shutdown();
+            queue.flush_on_shutdown(flush_size);
             log_remaining(queue);
             if let Err(e) = sender.send(()) {
                 warn!("Failed to notify termination: {:?}", e);
@@ -171,7 +171,7 @@ mod tests {
     impl Queue for Q {
         fn push(&mut self, _tag: String, _tm: SystemTime, _msg: Vec<u8>) {}
         fn flush(&mut self, _size: Option<usize>) {}
-        fn flush_on_shutdown(&mut self) {}
+        fn flush_on_shutdown(&mut self, _size: usize) {}
         fn len(&self) -> usize {
             0
         }
