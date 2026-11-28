@@ -39,6 +39,8 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
           RUST_LOG: "debug"
+          # Integration tests in tests/ talk to the fluentd service above.
+          FLUENTD_ADDR: "127.0.0.1:24224"
       - run: cargo build --workspace --verbose
   lint:
     name: Lint
@@ -53,4 +55,4 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt -- --color=always --check
       - run: cargo check --tests --workspace --verbose
-      - run: cargo clippy --workspace --verbose
+      - run: cargo clippy --workspace --all-targets --verbose -- -D warnings

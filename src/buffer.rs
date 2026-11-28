@@ -1,6 +1,6 @@
+use crate::rmps::Deserializer;
 use crate::rmps::decode as rdecode;
 use crate::rmps::encode as rencode;
-use crate::rmps::Deserializer;
 use crate::time_pack::TimePack;
 use rmp::encode;
 use serde::Deserialize;
@@ -152,7 +152,7 @@ mod test_pack_record {
 
 #[cfg(test)]
 mod unpack_response {
-    use super::{unpack_response, AckReply};
+    use super::{AckReply, unpack_response};
 
     #[test]
     fn it_should_unpack_as_ack_reply() {

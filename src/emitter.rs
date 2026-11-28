@@ -1,6 +1,7 @@
 use crate::buffer::{BufferError, Record};
 use crate::connect::*;
-use base64::{engine::general_purpose, Engine as _};
+use base64::{Engine as _, engine::general_purpose};
+use log::debug;
 use std::time::SystemTime;
 use uuid::Uuid;
 
@@ -69,7 +70,7 @@ mod test {
 
     impl WriteRead for TestErrStream {
         fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
-            Err(StreamError::AckUmatched("a".to_string(), "b".to_string()))
+            Err(StreamError::AckUnmatched("a".to_string(), "b".to_string()))
         }
     }
 

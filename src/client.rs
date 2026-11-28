@@ -3,7 +3,8 @@ use crate::connect;
 use crate::error::ClientError;
 use crate::queue::RecoverySettings;
 use crate::worker::{Message, Worker};
-use crossbeam_channel::{bounded, unbounded, Sender};
+use crossbeam_channel::{Sender, bounded, unbounded};
+use log::{debug, error, info};
 use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
@@ -12,6 +13,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 pub trait Client {
+    /// Queues a record to be sent to fluentd.
+    ///
+    /// Records are sent asynchronously by a worker thread, so returning `Ok` does not mean
+    /// that the record has been delivered. It may still be discarded later, for example when
+    /// sending fails in [`RecoveryMode::Discard`](crate::RecoveryMode::Discard) or when the
+    /// queue limit set by
+    /// [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries)
+    /// is reached. Such losses are reported only in the logs.
     fn send<A>(&self, tag: String, a: &A, timestamp: SystemTime) -> Result<(), ClientError>
     where
         A: Serialize;

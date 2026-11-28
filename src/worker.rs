@@ -1,6 +1,7 @@
 use crate::connect::*;
 use crate::queue::*;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use log::{error, info, trace, warn};
 use std::fmt::Debug;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -45,10 +46,10 @@ impl Worker {
     }
 
     pub fn join_handler(&mut self) {
-        if let Some(h) = self.handler.take() {
-            if let Err(e) = h.join() {
-                error!("Couldn't join on the associated thread: {:?}", e);
-            }
+        if let Some(h) = self.handler.take()
+            && let Err(e) = h.join()
+        {
+            error!("Couldn't join on the associated thread: {:?}", e);
         }
     }
 }
@@ -82,7 +83,7 @@ fn start_worker<S: WriteRead>(
             }
             Err(RecvTimeoutError::Disconnected) => {
                 warn!("Channel disconnected without a terminating message");
-                queue.flush(None);
+                queue.flush_on_shutdown(flush_size);
                 log_remaining(&queue);
                 break;
             }
@@ -117,7 +118,7 @@ fn handle_message(
         }
         Message::Terminating(sender) => {
             info!("Received a terminating message");
-            queue.flush(None);
+            queue.flush_on_shutdown(flush_size);
             log_remaining(queue);
             if let Err(e) = sender.send(()) {
                 warn!("Failed to notify termination: {:?}", e);
@@ -170,6 +171,7 @@ mod tests {
     impl Queue for Q {
         fn push(&mut self, _tag: String, _tm: SystemTime, _msg: Vec<u8>) {}
         fn flush(&mut self, _size: Option<usize>) {}
+        fn flush_on_shutdown(&mut self, _size: usize) {}
         fn len(&self) -> usize {
             0
         }

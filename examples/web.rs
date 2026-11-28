@@ -1,12 +1,10 @@
-#[macro_use]
-extern crate serde_derive;
-
 use actix_web::web::{Data, Json, Path};
-use actix_web::{error, get, middleware, App, HttpServer};
+use actix_web::{App, HttpServer, error, get, middleware};
 use log::info;
 use poston::{Client, RecoveryMode, RecoverySettings, Settings, WorkerPool};
 use rand::prelude::*;
 use rand::{self, distr::Alphanumeric};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
 use std::{io, iter};
