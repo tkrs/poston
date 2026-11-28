@@ -15,8 +15,8 @@ pub trait Queue {
     fn flush(&mut self, size: Option<usize>);
     /// Last flush before shutdown: sends every entry in chunks of at most `size` entries.
     ///
-    /// Unlike [`Queue::flush`], it keeps sending after a failure, unless fluentd seems
-    /// unreachable.
+    /// It stops at the first failure of any kind, so that shutdown waits for at most one
+    /// chunk's retries. Entries left are reported as discarded.
     fn flush_on_shutdown(&mut self, size: usize);
     fn len(&self) -> usize;
 }
@@ -42,10 +42,9 @@ enum OnFailure {
     /// Normal flush: in Enqueue mode, stop at the first failure kept for retry,
     /// so that newer records never overtake older ones.
     KeepOrder,
-    /// Shutdown flush: keep sending, since entries left at shutdown are discarded anyway,
-    /// but stop on a network error, since fluentd then seems unreachable and each
-    /// attempt could block until the retry timeout.
-    StopIfUnreachable,
+    /// Shutdown flush: stop at the first failure of any kind, so that shutdown does not
+    /// block for the retry timeout once per remaining chunk.
+    Shutdown,
 }
 
 type Entries = Vec<(SystemTime, Vec<u8>)>;
@@ -96,13 +95,13 @@ pub enum RecoveryMode {
     /// Discard chunks that fail to be sent.
     #[default]
     Discard,
-    /// Keep chunks that fail to be sent and retry them on the next flush.
+    /// Keep chunks that fail to be sent because of a network error, and retry them on the
+    /// next flush. Chunks that fail for another reason (for example an ack mismatch) are
+    /// discarded.
     ///
     /// Delivery is at least once: if a chunk is written but its ack is not received
     /// (for example on a read timeout), the chunk is sent again, so fluentd may receive
     /// the same records twice.
-    ///
-    /// Chunks that fail to be packed are discarded, because retrying would fail the same way.
     Enqueue,
 }
 
@@ -217,7 +216,6 @@ impl<S: WriteRead> QueueHandler<S> {
             let Err(err) = emitter.emit(&mut self.flusher) else {
                 continue;
             };
-            let unreachable = is_network_error(&err);
             let retried = should_retry(recovery_mode, &err);
             if retried {
                 warn!(
@@ -238,15 +236,23 @@ impl<S: WriteRead> QueueHandler<S> {
 
             let stop = match on_failure {
                 OnFailure::KeepOrder => retried,
-                OnFailure::StopIfUnreachable => unreachable,
+                OnFailure::Shutdown => true,
             };
             if stop {
                 let remaining = emitters.len();
                 if remaining > 0 {
-                    warn!(
-                        "{} remaining chunks are not sent in this attempt",
-                        remaining
-                    );
+                    match on_failure {
+                        OnFailure::KeepOrder => warn!(
+                            "{} remaining chunks are postponed to the next attempt",
+                            remaining
+                        ),
+                        OnFailure::Shutdown => warn!(
+                            "{} remaining chunks are not sent before shutdown",
+                            remaining
+                        ),
+                    }
+                    // Keep them in the queue: retried on the next flush, or counted as
+                    // discarded on shutdown.
                     newly_failed.extend(emitters.by_ref());
                 }
                 break;
@@ -299,7 +305,7 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
         while !self.messages.is_empty() {
             emitters.extend(self.grouped_emitters(Some(size)));
         }
-        self.emit(emitters, OnFailure::StopIfUnreachable);
+        self.emit(emitters, OnFailure::Shutdown);
         self.report_discarded(true);
     }
 
@@ -310,19 +316,13 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 
 /// Whether a chunk that failed with `err` should be kept for retry.
 ///
-/// Errors from packing the chunk are not retried, because retrying would fail the same way
-/// and the chunk would hold its place in the queue forever.
-/// Whether `err` means that fluentd could not be reached (connect, write, or read failed).
-fn is_network_error(err: &EmitterError) -> bool {
-    matches!(err, EmitterError::Stream(StreamError::Network(_)))
-}
-
+/// Only network errors (connect, write, or read failed) are retried. They affect every
+/// chunk alike while fluentd is unreachable, so stopping at the first one keeps the order
+/// without holding back chunks that could be sent. Other errors (pack failure, ack
+/// mismatch, malformed reply) concern one chunk, and retrying it could block every later
+/// chunk, so that chunk is discarded.
 fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
-    match (mode, err) {
-        (RecoveryMode::Discard, _) => false,
-        (RecoveryMode::Enqueue, EmitterError::Buffer(_)) => false,
-        (RecoveryMode::Enqueue, EmitterError::Stream(_)) => true,
-    }
+    mode == RecoveryMode::Enqueue && matches!(err, EmitterError::Stream(StreamError::Network(_)))
 }
 
 impl<S: WriteRead> Drop for QueueHandler<S> {
@@ -342,6 +342,10 @@ pub enum HandleResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn network_err() -> StreamError {
+        StreamError::Network(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+    }
     use itertools::Itertools;
 
     #[test]
@@ -428,7 +432,7 @@ mod tests {
         struct W;
         impl WriteRead for W {
             fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
-                Err(StreamError::AckUnmatched("x".into(), "y".into()))
+                Err(network_err())
             }
         }
 
@@ -493,7 +497,7 @@ mod tests {
         impl WriteRead for &mut W {
             fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
                 if self.fail {
-                    Err(StreamError::AckUnmatched("x".into(), "y".into()))
+                    Err(network_err())
                 } else {
                     self.sent += 1;
                     Ok(())
@@ -530,7 +534,7 @@ mod tests {
     impl WriteRead for &mut Recorder {
         fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
             if self.fail {
-                Err(StreamError::AckUnmatched("x".into(), "y".into()))
+                Err(network_err())
             } else {
                 // buf = [0x93, tag("a"), array_len(n), ...]; n < 16 in these tests.
                 self.sent.push((buf[3] & 0x0f) as usize);
@@ -746,11 +750,15 @@ mod tests {
 
         let buffer_err =
             || EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
-        let stream_err = || EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
+        let network = || EmitterError::Stream(network_err());
+        let ack_mismatch =
+            || EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
 
-        assert!(should_retry(RecoveryMode::Enqueue, &stream_err()));
+        assert!(should_retry(RecoveryMode::Enqueue, &network()));
+        assert!(!should_retry(RecoveryMode::Enqueue, &ack_mismatch()));
         assert!(!should_retry(RecoveryMode::Enqueue, &buffer_err()));
-        assert!(!should_retry(RecoveryMode::Discard, &stream_err()));
+        assert!(!should_retry(RecoveryMode::Discard, &network()));
+        assert!(!should_retry(RecoveryMode::Discard, &ack_mismatch()));
         assert!(!should_retry(RecoveryMode::Discard, &buffer_err()));
     }
 
@@ -764,7 +772,7 @@ mod tests {
             fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
                 self.calls += 1;
                 if self.calls == 1 {
-                    Err(StreamError::AckUnmatched("x".into(), "y".into()))
+                    Err(network_err())
                 } else {
                     // buf = [0x93, 0xa1, tag, ...] for one-character tags.
                     self.sent.push(buf[2]);
@@ -803,25 +811,44 @@ mod tests {
         assert_eq!(queue.len(), 0);
     }
 
-    #[test]
-    fn test_flush_on_shutdown_continues_after_a_failure() {
-        struct FailFirst {
-            calls: usize,
-            sent: Vec<u8>,
-        }
-        impl WriteRead for &mut FailFirst {
-            fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
-                self.calls += 1;
-                if self.calls == 1 {
-                    Err(StreamError::AckUnmatched("x".into(), "y".into()))
-                } else {
-                    self.sent.push(buf[2]);
-                    Ok(())
-                }
+    struct FailFirstWithAckMismatch {
+        calls: usize,
+        sent: Vec<u8>,
+    }
+    impl WriteRead for &mut FailFirstWithAckMismatch {
+        fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+            self.calls += 1;
+            if self.calls == 1 {
+                Err(StreamError::AckUnmatched("x".into(), "y".into()))
+            } else {
+                // buf = [0x93, 0xa1, tag, ...] for one-character tags.
+                self.sent.push(buf[2]);
+                Ok(())
             }
         }
+    }
 
-        let mut w = FailFirst {
+    #[test]
+    fn test_non_network_failure_is_discarded_and_later_chunks_are_sent() {
+        let mut w = FailFirstWithAckMismatch {
+            calls: 0,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        for tag in ["a", "b", "c"] {
+            queue.push(tag.to_string(), now, vec![0xc0]);
+        }
+
+        queue.flush(None);
+        // "a" is discarded instead of blocking "b" and "c".
+        assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_stops_at_any_failure() {
+        let mut w = FailFirstWithAckMismatch {
             calls: 0,
             sent: Vec::new(),
         };
@@ -832,9 +859,10 @@ mod tests {
         }
 
         queue.flush_on_shutdown(100);
-        // "a" fails, but "b" and "c" are still sent.
-        assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
-        assert_eq!(queue.len(), 1);
+        // "a" fails and is discarded; "b" and "c" are left and reported as discarded.
+        assert_eq!(queue.flusher.calls, 1);
+        assert!(queue.flusher.sent.is_empty());
+        assert_eq!(queue.len(), 2);
     }
 
     #[test]
