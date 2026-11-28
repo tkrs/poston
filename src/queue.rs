@@ -5,11 +5,16 @@ use crate::connect::*;
 use crate::emitter::{Emitter, EmitterError};
 use std::cmp;
 use std::collections::{HashMap, VecDeque};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// Minimum interval between reports of entries discarded by the queue limit.
+const DISCARD_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub trait Queue {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>);
     fn flush(&mut self, size: Option<usize>);
+    /// Last flush before shutdown: tries to send every entry, even after a failure.
+    fn flush_on_shutdown(&mut self);
     fn len(&self) -> usize;
 }
 
@@ -25,6 +30,8 @@ pub struct QueueHandler<S: WriteRead> {
     /// Whether new entries are being discarded because the queue is full.
     /// Cleared only when a new entry is accepted again.
     discarding: bool,
+    /// When discarded entries were last reported.
+    last_discard_report: Instant,
 }
 
 type Entries = Vec<(SystemTime, Vec<u8>)>;
@@ -55,8 +62,8 @@ impl RecoverySettings {
     /// When the limit is reached, newly received entries are discarded and entries
     /// already held (including those kept for retry) are kept. A warning is logged
     /// when entries start to be discarded, and the number of discarded entries is
-    /// logged at error level on each flush. Without this setting, entries are kept
-    /// without limit.
+    /// logged at error level at most every 10 seconds, when entries are accepted
+    /// again, and on shutdown. Without this setting, entries are kept without limit.
     ///
     /// This limit applies only to the worker's queue. Entries sent by
     /// [`Client::send`](crate::Client::send) first go through an unbounded channel,
@@ -91,6 +98,7 @@ impl<S: WriteRead> QueueHandler<S> {
             recovery_settings,
             discarded: 0,
             discarding: false,
+            last_discard_report: Instant::now(),
         }
     }
 
@@ -111,17 +119,22 @@ impl<S: WriteRead> QueueHandler<S> {
             .is_some_and(|max| self.len() >= max)
     }
 
-    fn report_discarded(&mut self) {
-        let discarded = std::mem::take(&mut self.discarded);
-        if discarded > 0 {
-            error!(
-                "Queue reached the limit ({}); {} new entries are discarded",
-                self.recovery_settings
-                    .max_queued_entries
-                    .unwrap_or_default(),
-                discarded
-            );
+    /// Reports discarded entries, at most once per [`DISCARD_REPORT_INTERVAL`] unless `force`.
+    fn report_discarded(&mut self, force: bool) {
+        if self.discarded == 0
+            || (!force && self.last_discard_report.elapsed() < DISCARD_REPORT_INTERVAL)
+        {
+            return;
         }
+        self.last_discard_report = Instant::now();
+        let discarded = std::mem::take(&mut self.discarded);
+        error!(
+            "Queue reached the limit ({}); {} new entries are discarded",
+            self.recovery_settings
+                .max_queued_entries
+                .unwrap_or_default(),
+            discarded
+        );
     }
 
     /// Takes up to `size` messages and groups them by tag, keeping the order of first appearance.
@@ -147,7 +160,11 @@ impl<S: WriteRead> QueueHandler<S> {
             .collect()
     }
 
-    fn emit_pending(&mut self, size: Option<usize>) {
+    /// Emits pending entries, up to `size` entries.
+    ///
+    /// With `stop_on_failure`, stops at the first retryable failure and keeps the rest
+    /// for the next attempt, to keep delivery order.
+    fn emit_pending(&mut self, size: Option<usize>, stop_on_failure: bool) {
         if self.messages.is_empty() && self.failed_emitters.is_empty() {
             return;
         }
@@ -185,6 +202,9 @@ impl<S: WriteRead> QueueHandler<S> {
                         err
                     );
                     newly_failed.push(emitter);
+                    if !stop_on_failure {
+                        continue;
+                    }
                     // Stop here and keep the remaining emitters for the next attempt.
                     // Sending them now could deliver newer records before the failed ones
                     // once the connection recovers, and each attempt may block until the
@@ -235,14 +255,22 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
         }
         if self.discarding {
             self.discarding = false;
+            self.report_discarded(true);
             info!("Queue is below the limit again; new entries are accepted");
         }
         self.messages.push_back(Message { tag, tm, raw: msg });
     }
 
     fn flush(&mut self, size: Option<usize>) {
-        self.emit_pending(size);
-        self.report_discarded();
+        self.emit_pending(size, true);
+        self.report_discarded(false);
+    }
+
+    fn flush_on_shutdown(&mut self) {
+        // Entries left here are discarded anyway, so delivering as many as possible
+        // matters more than keeping the order.
+        self.emit_pending(None, false);
+        self.report_discarded(true);
     }
 
     fn len(&self) -> usize {
@@ -264,8 +292,8 @@ fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
 
 impl<S: WriteRead> Drop for QueueHandler<S> {
     fn drop(&mut self) {
-        // Report entries discarded since the last flush.
-        self.report_discarded();
+        // Report entries discarded since the last report.
+        self.report_discarded(true);
     }
 }
 
@@ -572,7 +600,10 @@ mod tests {
         assert_eq!(queue.len(), 4);
 
         queue.flush(None);
-        assert_eq!(queue.discarded, 0, "reported and reset on flush");
+        assert_eq!(
+            queue.discarded, 2,
+            "not reported until the interval has passed"
+        );
         // Still full, so the warning is not repeated after the flush.
         assert!(queue.discarding);
         assert_eq!(
@@ -589,9 +620,10 @@ mod tests {
         assert_eq!(queue.flusher.sent, vec![3, 1]);
         assert_eq!(queue.len(), 0);
 
-        // Accepting a new entry clears the discarding state.
+        // Accepting a new entry clears the discarding state and reports the discarded entries.
         queue.push("a".to_string(), now, vec![0xc0]);
         assert!(!queue.discarding);
+        assert_eq!(queue.discarded, 0);
         assert_eq!(queue.len(), 1);
     }
 
@@ -737,5 +769,39 @@ mod tests {
         queue.flush(None);
         assert_eq!(queue.flusher.sent, vec![b'a', b'b', b'a']);
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_flush_on_shutdown_continues_after_a_failure() {
+        struct FailFirst {
+            calls: usize,
+            sent: Vec<u8>,
+        }
+        impl WriteRead for &mut FailFirst {
+            fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Err(StreamError::AckUnmatched("x".into(), "y".into()))
+                } else {
+                    self.sent.push(buf[2]);
+                    Ok(())
+                }
+            }
+        }
+
+        let mut w = FailFirst {
+            calls: 0,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::new(RecoveryMode::Enqueue));
+        for tag in ["a", "b", "c"] {
+            queue.push(tag.to_string(), now, vec![0xc0]);
+        }
+
+        queue.flush_on_shutdown();
+        // "a" fails, but "b" and "c" are still sent.
+        assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
+        assert_eq!(queue.len(), 1);
     }
 }

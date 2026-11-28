@@ -105,6 +105,9 @@ impl Proxy {
         thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { continue };
+                // Hold the lock while checking `down` and registering the connection,
+                // so that `set_down` cannot miss a connection accepted at the same time.
+                let mut conns = conns2.lock().unwrap();
                 if down2.load(Ordering::SeqCst) {
                     // Refuse while down: close the connection right away.
                     let _ = client.shutdown(Shutdown::Both);
@@ -114,11 +117,9 @@ impl Proxy {
                     let _ = client.shutdown(Shutdown::Both);
                     continue;
                 };
-                {
-                    let mut conns = conns2.lock().unwrap();
-                    conns.push(client.try_clone().unwrap());
-                    conns.push(server.try_clone().unwrap());
-                }
+                conns.push(client.try_clone().unwrap());
+                conns.push(server.try_clone().unwrap());
+                drop(conns);
                 pipe(client.try_clone().unwrap(), server.try_clone().unwrap());
                 pipe(server, client);
             }
@@ -133,8 +134,9 @@ impl Proxy {
 
     /// Starts an outage: closes the current connections and refuses new ones.
     pub fn set_down(&self) {
+        let mut conns = self.conns.lock().unwrap();
         self.down.store(true, Ordering::SeqCst);
-        for conn in self.conns.lock().unwrap().drain(..) {
+        for conn in conns.drain(..) {
             let _ = conn.shutdown(Shutdown::Both);
         }
     }

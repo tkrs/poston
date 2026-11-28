@@ -51,6 +51,9 @@ fn failed_chunks_are_retried_after_an_outage() {
         thread::sleep(Duration::from_millis(1000));
         proxy.set_up();
     });
+    // Give the worker time to send the chunks kept for retry before shutting down,
+    // so that the result does not depend on a single shutdown flush.
+    thread::sleep(Duration::from_secs(1));
     pool.terminate().expect("terminate");
 
     assert!(
