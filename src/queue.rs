@@ -114,8 +114,8 @@ impl RecoverySettings {
     /// (a network error after the write, read, and reconnect retries).
     ///
     /// The wait starts at `initial` and doubles on each consecutive failure up to `max`,
-    /// and goes back to `initial` once fluentd answers, or when a failure comes more than
-    /// `max` after the last wait ended. `initial` is capped at `max`; a zero
+    /// and goes back to `initial` once fluentd answers, or when a failing attempt starts
+    /// more than `max` after the last wait ended. `initial` is capped at `max`; a zero
     /// `max` turns the wait off. Chunks are sent on flushes, so the wait is effectively at
     /// least the flush period. While waiting, new entries are
     /// queued (see [`RecoverySettings::with_max_queued_entries`]). The defaults are 1 second
@@ -195,15 +195,18 @@ impl<S: WriteRead> QueueHandler<S> {
         self.retry_at.is_some_and(|t| Instant::now() < t)
     }
 
-    /// Schedules the next attempt after fluentd was found unreachable.
-    fn schedule_retry(&mut self) {
+    /// Schedules the next attempt after fluentd was found unreachable by an attempt that
+    /// started at `attempt_start`.
+    fn schedule_retry(&mut self, attempt_start: Instant) {
         let settings = &self.recovery_settings;
+        // An attempt that started long after the last wait ended begins a new outage: for
+        // example, the last held chunk was discarded and nothing was sent since. Measured
+        // from the start of the attempt, since a failing attempt can take a long time
+        // (reconnect and write retries) before it returns.
+        let new_outage = self.retry_at.is_some_and(|t| {
+            attempt_start.saturating_duration_since(t) > settings.retry_max_interval
+        });
         let now = Instant::now();
-        // A failure long after the last wait ended starts a new outage: for example, the
-        // last held chunk was discarded and nothing was sent since.
-        let new_outage = self
-            .retry_at
-            .is_some_and(|t| now.saturating_duration_since(t) > settings.retry_max_interval);
         let interval = match self.retry_interval {
             Some(prev) if !new_outage => prev.saturating_mul(2).min(settings.retry_max_interval),
             // A zero initial interval would never grow; use a small floor unless the
@@ -326,6 +329,7 @@ impl<S: WriteRead> QueueHandler<S> {
 
         let mut emitters = emitters.into_iter();
         while let Some(mut emitter) = emitters.next() {
+            let attempt_start = Instant::now();
             let result = emitter.emit(&mut self.flusher);
             if fluentd_answered(&result) {
                 self.retry_interval = None;
@@ -382,7 +386,7 @@ impl<S: WriteRead> QueueHandler<S> {
                                 remaining
                             );
                         }
-                        self.schedule_retry();
+                        self.schedule_retry(attempt_start);
                     }
                     FlushKind::Shutdown if remaining > 0 => warn!(
                         "{} remaining chunks are not sent before shutdown",
@@ -1117,7 +1121,7 @@ mod tests {
         let mut queue = QueueHandler::new(&mut w, settings);
         let mut intervals = Vec::new();
         for _ in 0..4 {
-            queue.schedule_retry();
+            queue.schedule_retry(Instant::now());
             intervals.push(queue.retry_interval.unwrap().as_secs());
         }
         assert_eq!(intervals, vec![1, 2, 3, 3]);
@@ -1188,7 +1192,7 @@ mod tests {
         let settings = RecoverySettings::new(RecoveryMode::Enqueue)
             .with_retry_interval(Duration::from_secs(30), Duration::from_secs(5));
         let mut queue = QueueHandler::new(&mut w, settings);
-        queue.schedule_retry();
+        queue.schedule_retry(Instant::now());
         assert_eq!(queue.retry_interval, Some(Duration::from_secs(5)));
     }
 
@@ -1215,7 +1219,7 @@ mod tests {
             .with_retry_interval(Duration::ZERO, Duration::from_secs(10));
         let mut queue = QueueHandler::new(&mut w, settings);
         for _ in 0..3 {
-            queue.schedule_retry();
+            queue.schedule_retry(Instant::now());
         }
         assert_eq!(queue.retry_interval, Some(Duration::from_millis(4)));
     }
@@ -1226,7 +1230,7 @@ mod tests {
         let settings = RecoverySettings::new(RecoveryMode::Enqueue)
             .with_retry_interval(Duration::MAX, Duration::MAX);
         let mut queue = QueueHandler::new(&mut w, settings);
-        queue.schedule_retry();
+        queue.schedule_retry(Instant::now());
         assert!(queue.waiting_for_retry());
     }
 
@@ -1261,9 +1265,9 @@ mod tests {
         let settings = RecoverySettings::new(RecoveryMode::Discard)
             .with_retry_interval(Duration::from_secs(1), Duration::from_secs(10));
         let mut queue = QueueHandler::new(&mut w, settings);
-        queue.schedule_retry();
+        queue.schedule_retry(Instant::now());
         // The next failure comes right after the wait (here: before it even ended).
-        queue.schedule_retry();
+        queue.schedule_retry(Instant::now());
         assert_eq!(queue.retry_interval, Some(Duration::from_secs(2)));
     }
 
@@ -1278,7 +1282,24 @@ mod tests {
         };
         queue.retry_interval = Some(Duration::from_secs(10));
         queue.retry_at = Some(long_ago);
-        queue.schedule_retry();
+        queue.schedule_retry(Instant::now());
         assert_eq!(queue.retry_interval, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn test_retry_interval_grows_even_when_failing_attempts_are_slow() {
+        let mut w = switch(true);
+        let settings = RecoverySettings::new(RecoveryMode::Discard)
+            .with_retry_interval(Duration::from_secs(1), Duration::from_secs(10));
+        let mut queue = QueueHandler::new(&mut w, settings);
+        let Some(start) = Instant::now().checked_sub(Duration::from_secs(60)) else {
+            return; // The clock started too recently to test this.
+        };
+        // The first failing attempt started 60s ago and waited 1s.
+        queue.schedule_retry(start);
+        queue.retry_at = start.checked_add(Duration::from_secs(1));
+        // The next attempt started right after the wait but took ~59s to fail.
+        queue.schedule_retry(start + Duration::from_secs(1));
+        assert_eq!(queue.retry_interval, Some(Duration::from_secs(2)));
     }
 }
