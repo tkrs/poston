@@ -141,9 +141,10 @@ pub struct Settings {
 
     pub write_retry_initial_delay: Duration,
     pub write_retry_max_delay: Duration,
-    /// How long to keep retrying to write a chunk and read its ack. It is checked between
-    /// attempts, so sending a chunk can take longer: the last attempt may reconnect (up to
-    /// `connection_retry_timeout`) and wait for the ack (up to `read_retry_timeout`).
+    /// How long to keep retrying to write a chunk and read its ack. It is checked only
+    /// between attempts, and each attempt may reconnect (up to `connection_retry_timeout`)
+    /// and wait for the ack (up to `read_retry_timeout`), so sending one chunk can take
+    /// longer than this.
     pub write_retry_timeout: Duration,
     pub read_retry_initial_delay: Duration,
     pub read_retry_max_delay: Duration,
