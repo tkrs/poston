@@ -284,6 +284,12 @@ impl<S: WriteRead> QueueHandler<S> {
     /// Emits pending entries, up to `size` entries, keeping delivery order.
     fn emit_pending(&mut self, size: Option<usize>) {
         if self.messages.is_empty() && self.failed_emitters.is_empty() {
+            // Nothing is held any more (for example, the last held chunk was discarded), so
+            // a later outage starts from the initial interval again.
+            if !self.waiting_for_retry() {
+                self.retry_interval = None;
+                self.retry_at = None;
+            }
             return;
         }
         if self.waiting_for_retry() {
@@ -1247,5 +1253,24 @@ mod tests {
         assert!(fluentd_answered(&Err(ack_mismatch)));
         assert!(!fluentd_answered(&Err(EmitterError::Stream(network_err()))));
         assert!(!fluentd_answered(&Err(pack_err)));
+    }
+
+    #[test]
+    fn test_retry_interval_resets_once_the_queue_is_empty() {
+        let mut w = switch(true);
+        let now = SystemTime::now();
+        let mut queue =
+            QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue).with_max_retries(0));
+        queue.retry_interval = Some(Duration::from_secs(10));
+        queue.push("a".to_string(), now, vec![0xc0]);
+
+        // The chunk fails and is discarded (no retries); fluentd never answered.
+        queue.flush(None);
+        assert_eq!(queue.len(), 0);
+        assert!(queue.retry_interval.is_some());
+
+        // An empty flush after the wait resets the interval.
+        queue.flush(None);
+        assert_eq!(queue.retry_interval, None);
     }
 }
