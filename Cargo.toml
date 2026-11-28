@@ -19,7 +19,6 @@ maintenance = { status = "experimental" }
 backoff = "0.4"
 base64 = "0.23"
 crossbeam-channel = "0.5"
-itertools = "0.15"
 log = "0.4"
 rmp = "0.8"
 rmp-serde = "1.1"
@@ -28,6 +27,7 @@ thiserror = "2.0"
 uuid = { version = "1.11", features = ["v4"] }
 
 [dev-dependencies]
+itertools = "0.15"
 pretty_env_logger = "0.6"
 actix-web = "4"
 rand = "0.10"

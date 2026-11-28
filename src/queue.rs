@@ -1,11 +1,10 @@
-use itertools::Itertools;
 use log::{error, warn};
 use uuid::Uuid;
 
 use crate::connect::*;
 use crate::emitter::Emitter;
 use std::cmp;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::SystemTime;
 
 pub trait Queue {
@@ -17,9 +16,21 @@ pub trait Queue {
 pub struct QueueHandler<S: WriteRead> {
     messages: VecDeque<Message>,
     failed_emitters: VecDeque<Emitter>,
+    /// Total number of entries in `failed_emitters`.
+    failed_entries: usize,
     flusher: S,
     recovery_settings: RecoverySettings,
+    /// Entries and chunks discarded by the queue limit since the last report.
+    discarded: Discarded,
 }
+
+#[derive(Debug, Default)]
+struct Discarded {
+    entries: usize,
+    chunks: usize,
+}
+
+type Entries = Vec<(SystemTime, Vec<u8>)>;
 
 #[derive(Debug, Clone)]
 struct Message {
@@ -31,22 +42,30 @@ struct Message {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RecoverySettings {
     recovery_mode: RecoveryMode,
-    max_failed_entries: Option<usize>,
+    max_queued_entries: Option<usize>,
 }
 impl RecoverySettings {
     pub fn new(recovery_mode: RecoveryMode) -> Self {
         Self {
             recovery_mode,
-            max_failed_entries: None,
+            max_queued_entries: None,
         }
     }
 
-    /// Limits the number of entries kept for retry in [`RecoveryMode::Enqueue`].
+    /// Limits the number of entries held by the worker: entries waiting to be sent
+    /// plus, in [`RecoveryMode::Enqueue`], entries kept for retry.
     ///
-    /// When the limit is exceeded, the oldest chunks are discarded with an error log.
-    /// Without this setting, failed entries are kept without limit.
-    pub fn with_max_failed_entries(mut self, max_failed_entries: usize) -> Self {
-        self.max_failed_entries = Some(max_failed_entries);
+    /// When the limit is exceeded, the oldest entries are discarded first and
+    /// a summary is logged at error level on each flush. Without this setting,
+    /// entries are kept without limit.
+    ///
+    /// - Entries kept for retry are discarded per chunk (a chunk is a batch of
+    ///   entries for one tag), so more entries than the excess may be discarded.
+    /// - A failed chunk larger than the limit cannot be kept and is discarded
+    ///   right away.
+    /// - `0` discards every entry.
+    pub fn with_max_queued_entries(mut self, max_queued_entries: usize) -> Self {
+        self.max_queued_entries = Some(max_queued_entries);
         self
     }
 }
@@ -63,55 +82,77 @@ impl<S: WriteRead> QueueHandler<S> {
         Self {
             messages: VecDeque::new(),
             failed_emitters: VecDeque::new(),
+            failed_entries: 0,
             flusher,
             recovery_settings,
+            discarded: Discarded::default(),
         }
     }
 
-    fn failed_entries(&self) -> usize {
-        self.failed_emitters.iter().map(|e| e.len()).sum()
+    fn pop_failed(&mut self) -> Option<Emitter> {
+        let emitter = self.failed_emitters.pop_front()?;
+        self.failed_entries -= emitter.len();
+        Some(emitter)
     }
 
-    /// Discards the oldest failed emitters until the retained entries fit in the limit.
-    fn evict_failed_emitters(&mut self) {
-        let Some(max) = self.recovery_settings.max_failed_entries else {
+    fn push_failed_front(&mut self, emitter: Emitter) {
+        self.failed_entries += emitter.len();
+        self.failed_emitters.push_front(emitter);
+    }
+
+    /// Discards the oldest entries until the queue fits in the limit.
+    ///
+    /// Failed emitters are always older than pending messages, so they are discarded first.
+    fn enforce_limit(&mut self) {
+        let Some(max) = self.recovery_settings.max_queued_entries else {
             return;
         };
-        let mut retained = self.failed_entries();
-        while retained > max {
-            let Some(emitter) = self.failed_emitters.pop_front() else {
+        while self.len() > max {
+            if let Some(emitter) = self.pop_failed() {
+                self.discarded.entries += emitter.len();
+                self.discarded.chunks += 1;
+            } else if self.messages.pop_front().is_some() {
+                self.discarded.entries += 1;
+            } else {
                 break;
-            };
-            retained -= emitter.len();
+            }
+        }
+    }
+
+    fn report_discarded(&mut self) {
+        let Discarded { entries, chunks } = std::mem::take(&mut self.discarded);
+        if entries > 0 {
             error!(
-                "Tag '{}' failed entries exceeded the limit ({}); {} entries are discarded. chunk: {}",
-                emitter.tag(),
-                max,
-                emitter.len(),
-                emitter.chunk_id()
+                "Queue exceeded the limit ({:?}); {} entries (including {} failed chunks) are discarded",
+                self.recovery_settings.max_queued_entries, entries, chunks
             );
         }
     }
 
+    /// Takes up to `size` messages and groups them by tag, keeping the order of first appearance.
     fn grouped_emitters(&mut self, size: Option<usize>) -> Vec<Emitter> {
         let mes_len = self.messages.len();
         let size = cmp::min(mes_len, size.unwrap_or(mes_len));
-        self.messages
-            .drain(0..size)
-            .map(|Message { tag, tm, raw }| (tag, (tm, raw)))
-            .into_group_map()
+
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut groups: Vec<(String, Entries)> = Vec::new();
+        for Message { tag, tm, raw } in self.messages.drain(0..size) {
+            match index.get(&tag) {
+                Some(&i) => groups[i].1.push((tm, raw)),
+                None => {
+                    index.insert(tag.clone(), groups.len());
+                    groups.push((tag, vec![(tm, raw)]));
+                }
+            }
+        }
+
+        groups
             .into_iter()
             .map(|(tag, entries)| Emitter::new(tag, Uuid::new_v4(), entries))
             .collect()
     }
-}
 
-impl<S: WriteRead> Queue for QueueHandler<S> {
-    fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>) {
-        self.messages.push_back(Message { tag, tm, raw: msg });
-    }
-
-    fn flush(&mut self, size: Option<usize>) {
+    fn emit_pending(&mut self, size: Option<usize>) {
         if self.messages.is_empty() && self.failed_emitters.is_empty() {
             return;
         }
@@ -126,7 +167,7 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
                 break;
             }
             budget = budget.saturating_sub(emitter.len());
-            emitters.extend(self.failed_emitters.pop_front());
+            emitters.extend(self.pop_failed());
         }
 
         // New messages are taken only after all failed emitters have been taken,
@@ -135,7 +176,7 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
             emitters.extend(self.grouped_emitters(size.map(|_| budget)));
         }
 
-        let recovery_mode = &self.recovery_settings.recovery_mode;
+        let recovery_mode = self.recovery_settings.recovery_mode;
         let mut newly_failed = Vec::new();
 
         for emitter in emitters {
@@ -164,14 +205,25 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 
         // Emitters that failed in this round are older than the ones still waiting.
         for emitter in newly_failed.into_iter().rev() {
-            self.failed_emitters.push_front(emitter);
+            self.push_failed_front(emitter);
         }
+    }
+}
 
-        self.evict_failed_emitters();
+impl<S: WriteRead> Queue for QueueHandler<S> {
+    fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>) {
+        self.messages.push_back(Message { tag, tm, raw: msg });
+        self.enforce_limit();
+    }
+
+    fn flush(&mut self, size: Option<usize>) {
+        self.emit_pending(size);
+        self.enforce_limit();
+        self.report_discarded();
     }
 
     fn len(&self) -> usize {
-        self.messages.len() + self.failed_entries()
+        self.messages.len() + self.failed_entries
     }
 }
 
@@ -185,6 +237,7 @@ pub enum HandleResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use itertools::Itertools;
 
     #[test]
     fn test_grouped_emitters() {
@@ -195,12 +248,7 @@ mod tests {
             }
         }
 
-        let mut queue = QueueHandler {
-            messages: VecDeque::new(),
-            failed_emitters: VecDeque::new(),
-            flusher: W,
-            recovery_settings: RecoverySettings::new(RecoveryMode::Discard),
-        };
+        let mut queue = QueueHandler::new(W, RecoverySettings::new(RecoveryMode::Discard));
 
         let now = SystemTime::now();
 
@@ -249,16 +297,7 @@ mod tests {
             }
         }
 
-        let messages = VecDeque::new();
-        let failed_emitters = VecDeque::new();
-        let flusher = W;
-
-        let mut queue = QueueHandler {
-            messages,
-            failed_emitters,
-            flusher,
-            recovery_settings: RecoverySettings::new(RecoveryMode::Enqueue),
-        };
+        let mut queue = QueueHandler::new(W, RecoverySettings::new(RecoveryMode::Enqueue));
 
         let now = SystemTime::now();
 
@@ -288,16 +327,7 @@ mod tests {
             }
         }
 
-        let messages = VecDeque::new();
-        let failed_emitters = VecDeque::new();
-        let flusher = W;
-
-        let mut queue = QueueHandler {
-            messages,
-            failed_emitters,
-            flusher,
-            recovery_settings: RecoverySettings::new(RecoveryMode::Enqueue),
-        };
+        let mut queue = QueueHandler::new(W, RecoverySettings::new(RecoveryMode::Enqueue));
 
         let now = SystemTime::now();
 
@@ -481,7 +511,7 @@ mod tests {
             sent: Vec::new(),
         };
         let now = SystemTime::now();
-        let settings = RecoverySettings::new(RecoveryMode::Enqueue).with_max_failed_entries(4);
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue).with_max_queued_entries(4);
         let mut queue = QueueHandler::new(&mut w, settings);
 
         // Failed chunks of sizes 2, 1, 2 (oldest first); total 5 exceeds the limit of 4.
@@ -491,7 +521,7 @@ mod tests {
             }
             queue.flush(None);
         }
-        // The oldest chunk (2 entries) is discarded.
+        // The oldest chunk (2 entries) is discarded as a whole.
         assert_eq!(
             queue
                 .failed_emitters
@@ -501,5 +531,85 @@ mod tests {
             vec![1, 2]
         );
         assert_eq!(queue.len(), 3);
+    }
+
+    #[test]
+    fn test_limit_covers_pending_messages_while_failed_emitters_remain() {
+        let mut w = Recorder {
+            fail: true,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue).with_max_queued_entries(5);
+        let mut queue = QueueHandler::new(&mut w, settings);
+
+        // Two failed chunks of 2 entries each.
+        for _ in 0..2 {
+            for _ in 0..2 {
+                queue.push("a".to_string(), now, vec![0xc0]);
+            }
+            queue.flush(None);
+        }
+        assert_eq!(queue.len(), 4);
+
+        // While failed chunks remain, new messages are not taken by a size-limited flush,
+        // but the queue as a whole must stay within the limit.
+        for _ in 0..10 {
+            queue.push("a".to_string(), now, vec![0xc0]);
+            queue.flush(Some(2));
+            assert!(queue.len() <= 5, "len: {}", queue.len());
+        }
+    }
+
+    #[test]
+    fn test_limit_applies_in_discard_mode() {
+        let mut w = Recorder {
+            fail: false,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let settings = RecoverySettings::new(RecoveryMode::Discard).with_max_queued_entries(3);
+        let mut queue = QueueHandler::new(&mut w, settings);
+
+        for i in 0..5u8 {
+            queue.push("a".to_string(), now, vec![i]);
+        }
+        // The oldest two messages are discarded.
+        assert_eq!(
+            queue
+                .messages
+                .iter()
+                .map(|m| m.raw.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![2], vec![3], vec![4]]
+        );
+        queue.flush(None);
+        assert_eq!(queue.flusher.sent, vec![3]);
+        assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_grouped_emitters_keep_order_of_first_appearance() {
+        let mut w = Recorder {
+            fail: false,
+            sent: Vec::new(),
+        };
+        let mut queue = QueueHandler::new(&mut w, RecoverySettings::default());
+        let now = SystemTime::now();
+        for tag in ["c", "a", "c", "b", "a"] {
+            queue.push(tag.to_string(), now, vec![0xc0]);
+        }
+        assert_eq!(
+            queue
+                .grouped_emitters(None)
+                .iter()
+                .map(|e| (e.tag().to_string(), e.len()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("c".to_string(), 2),
+                ("a".to_string(), 2),
+                ("b".to_string(), 1)
+            ]
+        );
     }
 }
