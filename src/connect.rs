@@ -369,15 +369,24 @@ impl Iterator for Delays {
         // A random delay in [0.5, 1.5) times the current interval.
         let factor =
             1.0 - Self::RANDOMIZATION_FACTOR + 2.0 * Self::RANDOMIZATION_FACTOR * fastrand::f64();
-        let delay = self.current.mul_f64(factor);
+        let delay = saturating_mul(self.current, factor);
         self.current = if self.current.as_secs_f64() >= self.max.as_secs_f64() / Self::MULTIPLIER {
             self.max
         } else {
-            self.current.mul_f64(Self::MULTIPLIER)
+            saturating_mul(self.current, Self::MULTIPLIER)
         };
-        // Stop instead of sleeping past the timeout.
-        (self.start.elapsed() + delay <= self.timeout).then_some(delay)
+        // Stop instead of sleeping past the timeout (an overflow counts as past it).
+        self.start
+            .elapsed()
+            .checked_add(delay)
+            .is_some_and(|end| end <= self.timeout)
+            .then_some(delay)
     }
+}
+
+/// `d * factor`, saturating at `Duration::MAX` instead of panicking on overflow.
+fn saturating_mul(d: Duration, factor: f64) -> Duration {
+    Duration::try_from_secs_f64(d.as_secs_f64() * factor).unwrap_or(Duration::MAX)
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -793,11 +802,31 @@ mod tests {
             let b = Backoff {
                 initial_delay: Duration::from_millis(50),
                 max_delay: Duration::from_secs(5),
-                timeout: Duration::from_millis(100),
+                timeout: Duration::from_millis(20),
             };
-            // 90ms have passed; the next delay is at least 25ms, which would cross 100ms.
-            let start = Instant::now() - Duration::from_millis(90);
-            assert_eq!(b.delays(start).next(), None);
+            // The first delay is at least 25ms, which would cross the 20ms timeout.
+            assert_eq!(b.delays(Instant::now()).next(), None);
+        }
+
+        #[test]
+        fn delays_saturate_instead_of_overflowing() {
+            let huge = Backoff {
+                initial_delay: Duration::MAX,
+                max_delay: Duration::MAX,
+                timeout: Duration::MAX,
+            };
+            // Neither the delay nor the timeout check panics.
+            let mut delays = huge.delays(Instant::now());
+            for _ in 0..5 {
+                delays.next();
+            }
+
+            // With a normal timeout, such delays are past it.
+            let b = Backoff {
+                timeout: Duration::from_secs(3600),
+                ..huge
+            };
+            assert_eq!(b.delays(Instant::now()).next(), None);
         }
 
         #[test]
