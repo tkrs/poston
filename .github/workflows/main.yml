@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         version:
-          - 1.83.0
+          - 1.90.0
           - stable
           - nightly
     services:
@@ -33,8 +33,8 @@ jobs:
           cache-directories: ~/.cache/sccache
       - uses: mozilla-actions/sccache-action@v0.0.9
       - run: |
-          echo "SCCACHE_GHA_ENABLED=true" >>$GITHUB_ENV
-          echo "RUSTC_WRAPPER=sccache" >>$GITHUB_ENV
+          echo "SCCACHE_GHA_ENABLED=true" >>"$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >>"$GITHUB_ENV"
       - run: cargo test --workspace --no-fail-fast -- --nocapture
         env:
           RUST_BACKTRACE: "1"
