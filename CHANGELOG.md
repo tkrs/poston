@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.0.0](https://github.com/tkrs/poston/compare/v1.3.0...v2.0.0) (2026-11-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* Settings::does_recover is removed (use recovery_settings). send returns ClientError::Terminated after terminate instead of Ok. ClientError::Buffer holds a boxed error, and SendChannel / ReceiveChannel hold no payload. With with_max_queued_entries set, send can return ClientError::QueueFull, and the limit now covers records waiting in the channel as well as the worker's queue.
+
+### Features
+
+* add queue limit (max_queued_entries) and clean up codebase ([#243](https://github.com/tkrs/poston/issues/243)) ([2b5ec20](https://github.com/tkrs/poston/commit/2b5ec203b519b4a04bfa2147d6bbfbce762d9d0a))
+* apply the queue limit to the client channel too, and export ClientError ([#246](https://github.com/tkrs/poston/issues/246)) ([efd72ec](https://github.com/tkrs/poston/commit/efd72ec9daea67baa682099103a58af87dc9443c))
+* back off retries while fluentd is unreachable, and add max retries ([#245](https://github.com/tkrs/poston/issues/245)) ([f58634f](https://github.com/tkrs/poston/commit/f58634f2d4bc0e1efc0c30fc03c76b1dd34353f8))
+
+
+### Bug Fixes
+
+* retry failed emitters without new messages and avoid panics ([#241](https://github.com/tkrs/poston/issues/241)) ([cd21b06](https://github.com/tkrs/poston/commit/cd21b061fb10abe4ebaf8160c321973112e7958f))
+
 ## [1.3.0](https://github.com/tkrs/poston/compare/v1.2.0...v1.3.0) (2025-06-03)
 
 

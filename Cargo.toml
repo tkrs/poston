@@ -2,7 +2,7 @@
 edition = "2024"
 rust-version = "1.90"
 name = "poston"
-version = "1.3.0"
+version = "2.0.0"
 authors = ["Takeru Sato <type.in.type@gmail.com>"]
 description = "Yet another Fluentd logger for Rust"
 documentation = "https://github.com/tkrs/poston"
