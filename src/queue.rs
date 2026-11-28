@@ -111,7 +111,8 @@ impl RecoverySettings {
     }
 
     /// Sets how long to wait before sending again after fluentd was found unreachable
-    /// (a network error after the write, read, and reconnect retries).
+    /// (a network error after the write, read, and reconnect retries). An ack that does not
+    /// come within `read_retry_timeout` also counts, since fluentd is then likely overloaded.
     ///
     /// The wait starts at `initial` and doubles on each consecutive failure up to `max`,
     /// and goes back to `initial` once fluentd answers, or when a failing attempt starts
@@ -220,7 +221,8 @@ impl<S: WriteRead> QueueHandler<S> {
         // An interval too large for `Instant` waits for a long time rather than not at all.
         self.retry_at = now
             .checked_add(interval)
-            .or_else(|| now.checked_add(MAX_RETRY_WAIT));
+            .or_else(|| now.checked_add(MAX_RETRY_WAIT))
+            .or_else(|| now.checked_add(Duration::from_secs(1)));
         if interval.is_zero() {
             debug!("fluentd seems unreachable; trying again on the next flush");
         } else {
