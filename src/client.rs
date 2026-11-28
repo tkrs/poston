@@ -201,8 +201,10 @@ impl WorkerPool {
         self.max_held.is_some_and(|max| self.held.total() >= max)
     }
 
-    /// Takes a slot in the channel for one record. Returns false if the limit is reached;
-    /// the counter is not changed then, so a refused send never makes others fail.
+    /// Reserves room for one record under the queue limit, which covers the records in
+    /// the channel (`pending`) and in the worker's queue (`queued`) together. On success,
+    /// increments `pending`. Returns false if the limit is reached; `pending` is not
+    /// changed then, so a refused send never makes others fail.
     fn reserve(&self) -> bool {
         let pending = &self.held.pending;
         match self.max_held {
