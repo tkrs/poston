@@ -1,4 +1,4 @@
-use log::{error, warn};
+use log::{error, info, warn};
 use uuid::Uuid;
 
 use crate::connect::*;
@@ -22,6 +22,9 @@ pub struct QueueHandler<S: WriteRead> {
     recovery_settings: RecoverySettings,
     /// New entries discarded by the queue limit since the last report.
     discarded: usize,
+    /// Whether new entries are being discarded because the queue is full.
+    /// Cleared only when a new entry is accepted again.
+    discarding: bool,
 }
 
 type Entries = Vec<(SystemTime, Vec<u8>)>;
@@ -87,6 +90,7 @@ impl<S: WriteRead> QueueHandler<S> {
             flusher,
             recovery_settings,
             discarded: 0,
+            discarding: false,
         }
     }
 
@@ -202,7 +206,8 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>) {
         // Flushing never increases the number of held entries, so checking here is enough.
         if self.is_full() {
-            if self.discarded == 0 {
+            if !self.discarding {
+                self.discarding = true;
                 warn!(
                     "Queue reached the limit ({}); new entries are discarded",
                     self.recovery_settings
@@ -212,6 +217,10 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
             }
             self.discarded += 1;
             return;
+        }
+        if self.discarding {
+            self.discarding = false;
+            info!("Queue is below the limit again; new entries are accepted");
         }
         self.messages.push_back(Message { tag, tm, raw: msg });
     }
@@ -544,10 +553,13 @@ mod tests {
             queue.push("a".to_string(), now, vec![0xc0]);
         }
         assert_eq!(queue.discarded, 2);
+        assert!(queue.discarding);
         assert_eq!(queue.len(), 4);
 
         queue.flush(None);
         assert_eq!(queue.discarded, 0, "reported and reset on flush");
+        // Still full, so the warning is not repeated after the flush.
+        assert!(queue.discarding);
         assert_eq!(
             queue
                 .failed_emitters
@@ -561,6 +573,11 @@ mod tests {
         queue.flush(None);
         assert_eq!(queue.flusher.sent, vec![3, 1]);
         assert_eq!(queue.len(), 0);
+
+        // Accepting a new entry clears the discarding state.
+        queue.push("a".to_string(), now, vec![0xc0]);
+        assert!(!queue.discarding);
+        assert_eq!(queue.len(), 1);
     }
 
     #[test]
