@@ -321,6 +321,8 @@ impl<E> RetryError<E> {
 #[derive(Debug, Clone, Copy)]
 struct Backoff {
     initial_delay: Duration,
+    /// Caps the interval before randomization, so a single delay can be up to 1.5x this
+    /// (the same as the `backoff` crate this replaces).
     max_delay: Duration,
     /// Retries stop once this much time has passed since the first attempt, counting the
     /// time spent in the attempts as well as the sleeps.
