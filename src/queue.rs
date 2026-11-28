@@ -139,7 +139,7 @@ impl RecoverySettings {
     /// records arriving while the worker waits for an ack. Without this setting, records
     /// are held without limit.
     ///
-    /// As a safeguard, the worker also discards new records if its queue alone exceeds the
+    /// As a safeguard, the worker also discards new records if its queue alone reaches the
     /// limit, logging a warning when that starts and the number discarded at error level
     /// (each at most every 10 seconds, and the number also on shutdown).
     ///

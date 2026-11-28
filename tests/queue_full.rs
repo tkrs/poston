@@ -1,6 +1,7 @@
-//! Checks that `send` returns `ClientError::QueueFull` when the channel to the worker is
-//! full. Uses a server that accepts connections but never acks, so the worker blocks while
-//! waiting for an ack and the channel fills up. Does not need fluentd.
+//! Checks that `send` returns `ClientError::QueueFull` when the queue limit is reached (the
+//! records in the channel to the worker plus those in its queue). Uses a server that
+//! accepts connections but never acks, so the worker blocks while waiting for an ack and
+//! records pile up. Does not need fluentd.
 
 use poston::{Client, ClientError, RecoveryMode, RecoverySettings, Settings, WorkerPool};
 use serde::Serialize;
@@ -81,7 +82,7 @@ fn send(pool: &WorkerPool, seq: u32) -> Result<(), ClientError> {
 }
 
 #[test]
-fn send_returns_queue_full_when_the_channel_is_full() {
+fn send_returns_queue_full_when_the_queue_limit_is_reached() {
     let server = SilentServer::start();
     let pool = WorkerPool::with_settings(&server.addr, &settings(Some(2))).expect("connect");
 

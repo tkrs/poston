@@ -46,9 +46,9 @@ pub struct WorkerPool {
     terminated: RwLock<bool>,
     /// A copy of `terminated` for the cheap check before serializing, without the lock.
     terminated_hint: AtomicBool,
-    /// The outcome of the first `terminate` (`Some(true)` if it succeeded), set once it
-    /// has finished, so that later calls can wait for it and report the same outcome.
-    terminate_done: (Mutex<Option<bool>>, Condvar),
+    /// The outcome of the first `terminate`, set once it has finished, so that later calls
+    /// can wait for it and report the same outcome.
+    terminate_done: (Mutex<Option<TerminateOutcome>>, Condvar),
 }
 
 impl WorkerPool {
@@ -144,11 +144,7 @@ impl Client for WorkerPool {
             if *terminated {
                 drop(terminated);
                 info!("Worker does already terminated; waiting for it to finish.");
-                return if self.wait_for_termination() {
-                    Ok(())
-                } else {
-                    Err(ClientError::ReceiveChannel)
-                };
+                return self.wait_for_termination().into_result();
             }
             *terminated = true;
             self.terminated_hint.store(true, Ordering::Release);
@@ -156,14 +152,17 @@ impl Client for WorkerPool {
             info!("Sending terminate message to worker.");
             let (sender, receiver) = bounded::<()>(0);
             if self.sender.send(Message::Terminating(sender)).is_err() {
-                self.finish_termination(false);
+                self.finish_termination(TerminateOutcome::SendChannel);
                 return Err(ClientError::SendChannel);
             }
             receiver
         };
-        let result = receiver.recv().map_err(|_| ClientError::ReceiveChannel);
-        self.finish_termination(result.is_ok());
-        result
+        let outcome = match receiver.recv() {
+            Ok(()) => TerminateOutcome::Done,
+            Err(_) => TerminateOutcome::ReceiveChannel,
+        };
+        self.finish_termination(outcome);
+        outcome.into_result()
     }
 }
 
@@ -178,20 +177,20 @@ impl WorkerPool {
         }
     }
 
-    fn finish_termination(&self, succeeded: bool) {
+    fn finish_termination(&self, outcome: TerminateOutcome) {
         let (done, cvar) = &self.terminate_done;
-        *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(succeeded);
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         cvar.notify_all();
     }
 
-    /// Waits for the first `terminate` to finish, and returns whether it succeeded.
-    fn wait_for_termination(&self) -> bool {
+    /// Waits for the first `terminate` to finish, and returns its outcome.
+    fn wait_for_termination(&self) -> TerminateOutcome {
         let (done, cvar) = &self.terminate_done;
         let done = done.lock().unwrap_or_else(|e| e.into_inner());
         let done = cvar
             .wait_while(done, |done| done.is_none())
             .unwrap_or_else(|e| e.into_inner());
-        done.unwrap_or(false)
+        done.unwrap_or(TerminateOutcome::ReceiveChannel)
     }
 
     fn is_terminated(&self) -> bool {
@@ -216,6 +215,13 @@ impl WorkerPool {
                 loop {
                     let queued = self.held.queued.load(Ordering::Acquire);
                     if n.saturating_add(queued) >= max {
+                        // The worker moves a record from `pending` to `queued` in two steps,
+                        // so the two loads may count it twice; check `pending` again.
+                        let current = pending.load(Ordering::Acquire);
+                        if current < n {
+                            n = current;
+                            continue;
+                        }
                         return false;
                     }
                     match pending.compare_exchange_weak(
@@ -229,6 +235,24 @@ impl WorkerPool {
                     }
                 }
             }
+        }
+    }
+}
+
+/// How the first `terminate` ended.
+#[derive(Debug, Clone, Copy)]
+enum TerminateOutcome {
+    Done,
+    SendChannel,
+    ReceiveChannel,
+}
+
+impl TerminateOutcome {
+    fn into_result(self) -> Result<(), ClientError> {
+        match self {
+            TerminateOutcome::Done => Ok(()),
+            TerminateOutcome::SendChannel => Err(ClientError::SendChannel),
+            TerminateOutcome::ReceiveChannel => Err(ClientError::ReceiveChannel),
         }
     }
 }
