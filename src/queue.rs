@@ -14,6 +14,10 @@ const DISCARD_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const DEFAULT_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(1);
 /// Default maximum interval before retrying after fluentd was unreachable.
 const DEFAULT_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(10);
+/// Floor of the initial retry interval, so that it can grow.
+const MIN_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+/// Wait used when the retry interval is too large to add to `Instant`.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 pub trait Queue {
     fn push(&mut self, tag: String, tm: SystemTime, msg: Vec<u8>);
@@ -110,7 +114,8 @@ impl RecoverySettings {
     /// (a network error after the write, read, and reconnect retries).
     ///
     /// The wait starts at `initial` and doubles on each consecutive failure up to `max`,
-    /// and goes back to `initial` once fluentd answers. `initial` is capped at `max`. While waiting, new entries are
+    /// and goes back to `initial` once fluentd answers. `initial` is capped at `max`; a zero
+    /// `max` turns the wait off. While waiting, new entries are
     /// queued (see [`RecoverySettings::with_max_queued_entries`]). The defaults are 1 second
     /// and 10 seconds. The last flush before shutdown does not wait.
     pub fn with_retry_interval(mut self, initial: Duration, max: Duration) -> Self {
@@ -192,13 +197,20 @@ impl<S: WriteRead> QueueHandler<S> {
     fn schedule_retry(&mut self) {
         let settings = &self.recovery_settings;
         let interval = match self.retry_interval {
+            // A zero initial interval would never grow; use a small floor unless the
+            // max is zero too (no waiting at all).
             None => settings
                 .retry_initial_interval
+                .max(MIN_RETRY_INTERVAL)
                 .min(settings.retry_max_interval),
             Some(prev) => prev.saturating_mul(2).min(settings.retry_max_interval),
         };
         self.retry_interval = Some(interval);
-        self.retry_at = Instant::now().checked_add(interval);
+        let now = Instant::now();
+        // An interval too large for `Instant` waits for a long time rather than not at all.
+        self.retry_at = now
+            .checked_add(interval)
+            .or_else(|| now.checked_add(MAX_RETRY_WAIT));
         warn!(
             "fluentd seems unreachable; the next attempt is in {:?}",
             interval
@@ -313,7 +325,16 @@ impl<S: WriteRead> QueueHandler<S> {
                 continue;
             };
             let network = is_network_error(&err);
-            if settings.recovery_mode == RecoveryMode::Enqueue && network {
+            if kind == FlushKind::Shutdown && network {
+                // No later attempt; counted as discarded by the caller.
+                warn!(
+                    "Tag '{}' error occurred during emitting messages before shutdown; they are not sent. chunk: {}, cause: '{:?}'",
+                    emitter.tag(),
+                    emitter.chunk_id(),
+                    err
+                );
+                kept.push(emitter);
+            } else if settings.recovery_mode == RecoveryMode::Enqueue && network {
                 let failures = emitter.record_failure();
                 if settings.max_retries.is_some_and(|max| failures > max) {
                     error!(
@@ -1164,5 +1185,38 @@ mod tests {
         // The ack mismatch shows that fluentd is reachable.
         queue.flush(None);
         assert_eq!(queue.retry_interval, None);
+    }
+
+    #[test]
+    fn test_zero_initial_retry_interval_still_grows() {
+        let mut w = switch(true);
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue)
+            .with_retry_interval(Duration::ZERO, Duration::from_secs(10));
+        let mut queue = QueueHandler::new(&mut w, settings);
+        for _ in 0..3 {
+            queue.schedule_retry();
+        }
+        assert_eq!(queue.retry_interval, Some(Duration::from_millis(4)));
+    }
+
+    #[test]
+    fn test_huge_retry_interval_still_waits() {
+        let mut w = switch(true);
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue)
+            .with_retry_interval(Duration::MAX, Duration::MAX);
+        let mut queue = QueueHandler::new(&mut w, settings);
+        queue.schedule_retry();
+        assert!(queue.waiting_for_retry());
+    }
+
+    #[test]
+    fn test_shutdown_failure_is_not_counted_as_a_retry() {
+        let mut w = switch(true);
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
+        queue.push("a".to_string(), now, vec![0xc0]);
+        queue.flush_on_shutdown(100);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.failed_emitters[0].failures(), 0);
     }
 }
