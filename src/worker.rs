@@ -6,13 +6,24 @@ use std::fmt::Debug;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug)]
 pub struct Worker {
     handler: Option<thread::JoinHandle<()>>,
+    /// Cleared when the worker thread ends, including by a panic.
+    alive: Arc<AtomicBool>,
+}
+
+/// Clears the flag when dropped, so that it is cleared even if the thread panics.
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Worker {
@@ -29,8 +40,11 @@ impl Worker {
         A: ToSocketAddrs + Clone + Debug + Send + 'static,
     {
         let mut stream: Stream<A, TcpStream> = Stream::connect(addr, conn_settings)?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let guard = AliveGuard(alive.clone());
         let thread_builder = thread::Builder::new().name("fluent-worker-pool".to_owned());
         let handler = thread_builder.spawn(move || {
+            let _guard = guard;
             start_worker(
                 &mut stream,
                 receiver,
@@ -46,7 +60,13 @@ impl Worker {
 
         Ok(Self {
             handler: Some(handler),
+            alive,
         })
+    }
+
+    /// Whether the worker thread is still running.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
     pub fn join_handler(&mut self) {
@@ -283,5 +303,31 @@ mod tests {
         drop(sender);
 
         done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+
+    #[test]
+    fn worker_is_not_alive_after_its_thread_ends() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sender, receiver) = unbounded();
+        let worker = Worker::create(
+            addr,
+            ConnectionSettings::default(),
+            receiver,
+            Arc::new(AtomicUsize::new(0)),
+            Duration::from_millis(1),
+            1,
+            RecoverySettings::default(),
+        )
+        .unwrap();
+        assert!(worker.is_alive());
+
+        // Dropping the sender disconnects the channel, so the worker thread ends.
+        drop(sender);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.is_alive() {
+            assert!(Instant::now() < deadline, "the worker thread did not end");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }

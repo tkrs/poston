@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 pub trait Client {
@@ -43,6 +43,8 @@ pub struct WorkerPool {
     /// `terminate` cannot put the terminating message ahead of a record that `send`
     /// reports as queued.
     terminated: RwLock<bool>,
+    /// Set once the first `terminate` has finished, so that later calls can wait for it.
+    terminate_done: (Mutex<bool>, Condvar),
 }
 
 impl WorkerPool {
@@ -92,6 +94,7 @@ impl WorkerPool {
             pending,
             max_pending: settings.recovery_settings.max_queued_entries(),
             terminated: RwLock::new(false),
+            terminate_done: (Mutex::new(false), Condvar::new()),
         })
     }
 }
@@ -107,7 +110,7 @@ impl Client for WorkerPool {
             return Err(ClientError::Terminated);
         }
         if self.queue_is_full() {
-            return Err(ClientError::QueueFull);
+            return Err(self.queue_full_error());
         }
 
         // Serialize without holding the lock: the caller's `Serialize` code may be slow, or
@@ -120,7 +123,7 @@ impl Client for WorkerPool {
             return Err(ClientError::Terminated);
         }
         if !self.reserve() {
-            return Err(ClientError::QueueFull);
+            return Err(self.queue_full_error());
         }
         self.sender
             .send(Message::Queuing(tag, timestamp, buf))
@@ -134,25 +137,52 @@ impl Client for WorkerPool {
         let receiver = {
             let mut terminated = self.terminated.write().unwrap_or_else(|e| e.into_inner());
             if *terminated {
-                info!("Worker does already terminated.");
+                drop(terminated);
+                info!("Worker does already terminated; waiting for it to finish.");
+                self.wait_for_termination();
                 return Ok(());
             }
             *terminated = true;
 
             info!("Sending terminate message to worker.");
             let (sender, receiver) = bounded::<()>(0);
-            self.sender
-                .send(Message::Terminating(sender))
-                .map_err(|_| ClientError::SendChannel)?;
+            if self.sender.send(Message::Terminating(sender)).is_err() {
+                self.finish_termination();
+                return Err(ClientError::SendChannel);
+            }
             receiver
         };
-        receiver.recv().map_err(|_| ClientError::ReceiveChannel)?;
-
-        Ok(())
+        let result = receiver.recv().map_err(|_| ClientError::ReceiveChannel);
+        self.finish_termination();
+        result
     }
 }
 
 impl WorkerPool {
+    /// `QueueFull`, or `SendChannel` if the worker has stopped: the counter is decremented
+    /// only by the worker, so it would otherwise stay at the limit for good.
+    fn queue_full_error(&self) -> ClientError {
+        if self.worker.is_alive() {
+            ClientError::QueueFull
+        } else {
+            ClientError::SendChannel
+        }
+    }
+
+    fn finish_termination(&self) {
+        let (done, cvar) = &self.terminate_done;
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    fn wait_for_termination(&self) {
+        let (done, cvar) = &self.terminate_done;
+        let done = done.lock().unwrap_or_else(|e| e.into_inner());
+        let _done = cvar
+            .wait_while(done, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+
     fn is_terminated(&self) -> bool {
         *self.terminated.read().unwrap_or_else(|e| e.into_inner())
     }

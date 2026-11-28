@@ -130,3 +130,26 @@ fn send_does_not_fail_without_a_queue_limit() {
     }
     pool.terminate().expect("terminate");
 }
+
+#[test]
+fn a_second_terminate_waits_for_the_first_to_finish() {
+    let server = SilentServer::start();
+    let pool = WorkerPool::with_settings(&server.addr, &settings(None)).expect("connect");
+    // Make the worker block waiting for an ack, so the first terminate takes a while.
+    send(&pool, 0).expect("first send");
+    server.wait_for_data();
+
+    thread::scope(|s| {
+        let first = s.spawn(|| pool.terminate());
+        thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        pool.terminate().expect("second terminate");
+        // The worker was blocked for up to 3s; the second call waited for it.
+        assert!(
+            start.elapsed() >= Duration::from_millis(500),
+            "returned after {:?}",
+            start.elapsed()
+        );
+        first.join().unwrap().expect("first terminate");
+    });
+}
