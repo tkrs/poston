@@ -115,7 +115,8 @@ impl RecoverySettings {
     ///
     /// The wait starts at `initial` and doubles on each consecutive failure up to `max`,
     /// and goes back to `initial` once fluentd answers. `initial` is capped at `max`; a zero
-    /// `max` turns the wait off. While waiting, new entries are
+    /// `max` turns the wait off. Chunks are sent on flushes, so the wait is effectively at
+    /// least the flush period. While waiting, new entries are
     /// queued (see [`RecoverySettings::with_max_queued_entries`]). The defaults are 1 second
     /// and 10 seconds. The last flush before shutdown does not wait.
     pub fn with_retry_interval(mut self, initial: Duration, max: Duration) -> Self {
@@ -211,10 +212,14 @@ impl<S: WriteRead> QueueHandler<S> {
         self.retry_at = now
             .checked_add(interval)
             .or_else(|| now.checked_add(MAX_RETRY_WAIT));
-        warn!(
-            "fluentd seems unreachable; the next attempt is in {:?}",
-            interval
-        );
+        if interval.is_zero() {
+            debug!("fluentd seems unreachable; trying again on the next flush");
+        } else {
+            warn!(
+                "fluentd seems unreachable; the next attempt is in {:?}",
+                interval
+            );
+        }
     }
 
     fn pop_failed(&mut self) -> Option<Emitter> {
@@ -316,8 +321,7 @@ impl<S: WriteRead> QueueHandler<S> {
         let mut emitters = emitters.into_iter();
         while let Some(mut emitter) = emitters.next() {
             let result = emitter.emit(&mut self.flusher);
-            if !result.as_ref().is_err_and(is_network_error) {
-                // fluentd answered, so it is reachable again.
+            if fluentd_answered(&result) {
                 self.retry_interval = None;
                 self.retry_at = None;
             }
@@ -438,6 +442,17 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 
     fn len(&self) -> usize {
         self.messages.len() + self.failed_entries
+    }
+}
+
+/// Whether fluentd answered: the chunk was sent, or fluentd replied with a mismatched ack or
+/// a malformed reply. A pack failure happens before contacting fluentd, so it does not count.
+fn fluentd_answered(result: &Result<(), EmitterError>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(EmitterError::Stream(StreamError::Network(_))) => false,
+        Err(EmitterError::Stream(_)) => true,
+        Err(EmitterError::Buffer(_)) => false,
     }
 }
 
@@ -1218,5 +1233,19 @@ mod tests {
         queue.flush_on_shutdown(100);
         assert_eq!(queue.len(), 1);
         assert_eq!(queue.failed_emitters[0].failures(), 0);
+    }
+
+    #[test]
+    fn test_fluentd_answered() {
+        use crate::buffer::BufferError;
+        use rmp_serde::encode::Error as EncodeError;
+
+        let pack_err = EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
+        let ack_mismatch = EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
+
+        assert!(fluentd_answered(&Ok(())));
+        assert!(fluentd_answered(&Err(ack_mismatch)));
+        assert!(!fluentd_answered(&Err(EmitterError::Stream(network_err()))));
+        assert!(!fluentd_answered(&Err(pack_err)));
     }
 }
