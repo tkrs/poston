@@ -1,4 +1,4 @@
-use log::{error, warn};
+use log::{debug, error, warn};
 use uuid::Uuid;
 
 use crate::connect::*;
@@ -15,8 +15,9 @@ pub trait Queue {
     fn flush(&mut self, size: Option<usize>);
     /// Last flush before shutdown: sends every entry in chunks of at most `size` entries.
     ///
-    /// It stops at the first failure of any kind, so that shutdown waits for at most one
-    /// chunk's retries. Entries left are reported as discarded.
+    /// It stops at the first failure that involves fluentd (network error, ack mismatch, or
+    /// malformed reply), so that shutdown waits for at most one chunk's retries. Entries left
+    /// are reported as discarded.
     fn flush_on_shutdown(&mut self, size: usize);
     fn len(&self) -> usize;
 }
@@ -42,8 +43,9 @@ enum OnFailure {
     /// Normal flush: in Enqueue mode, stop at the first failure kept for retry,
     /// so that newer records never overtake older ones.
     KeepOrder,
-    /// Shutdown flush: stop at the first failure of any kind, so that shutdown does not
-    /// block for the retry timeout once per remaining chunk.
+    /// Shutdown flush: stop at the first failure that involves fluentd, so that shutdown
+    /// does not block for the retry timeout once per remaining chunk. A pack failure does
+    /// not wait for anything, so the remaining chunks are still sent.
     Shutdown,
 }
 
@@ -234,15 +236,12 @@ impl<S: WriteRead> QueueHandler<S> {
                 );
             }
 
-            let stop = match on_failure {
-                OnFailure::KeepOrder => retried,
-                OnFailure::Shutdown => true,
-            };
+            let stop = should_stop(on_failure, retried, &err);
             if stop {
                 let remaining = emitters.len();
                 if remaining > 0 {
                     match on_failure {
-                        OnFailure::KeepOrder => warn!(
+                        OnFailure::KeepOrder => debug!(
                             "{} remaining chunks are postponed to the next attempt",
                             remaining
                         ),
@@ -323,6 +322,14 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 /// chunk, so that chunk is discarded.
 fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
     mode == RecoveryMode::Enqueue && matches!(err, EmitterError::Stream(StreamError::Network(_)))
+}
+
+/// Whether to stop emitting the remaining chunks after a chunk failed with `err`.
+fn should_stop(on_failure: OnFailure, retried: bool, err: &EmitterError) -> bool {
+    match on_failure {
+        OnFailure::KeepOrder => retried,
+        OnFailure::Shutdown => matches!(err, EmitterError::Stream(_)),
+    }
 }
 
 impl<S: WriteRead> Drop for QueueHandler<S> {
@@ -905,5 +912,23 @@ mod tests {
         // Only the first chunk is attempted; the rest are left (and reported as discarded).
         assert_eq!(queue.flusher.calls, 1);
         assert_eq!(queue.len(), 3);
+    }
+
+    #[test]
+    fn test_should_stop() {
+        use crate::buffer::BufferError;
+        use rmp_serde::encode::Error as EncodeError;
+
+        let pack_err = EmitterError::Buffer(BufferError::Pack(EncodeError::Syntax("x".into())));
+        let network = EmitterError::Stream(network_err());
+        let ack_mismatch = EmitterError::Stream(StreamError::AckUnmatched("x".into(), "y".into()));
+
+        assert!(should_stop(OnFailure::KeepOrder, true, &network));
+        assert!(!should_stop(OnFailure::KeepOrder, false, &ack_mismatch));
+        assert!(!should_stop(OnFailure::KeepOrder, false, &pack_err));
+
+        assert!(should_stop(OnFailure::Shutdown, false, &network));
+        assert!(should_stop(OnFailure::Shutdown, false, &ack_mismatch));
+        assert!(!should_stop(OnFailure::Shutdown, false, &pack_err));
     }
 }

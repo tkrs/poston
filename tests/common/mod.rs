@@ -105,18 +105,25 @@ impl Proxy {
         thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { continue };
-                // Hold the lock while checking `down` and registering the connection,
-                // so that `set_down` cannot miss a connection accepted at the same time.
-                let mut conns = conns2.lock().unwrap();
                 if down2.load(Ordering::SeqCst) {
                     // Refuse while down: close the connection right away.
                     let _ = client.shutdown(Shutdown::Both);
                     continue;
                 }
+                // Connect to upstream before taking the lock, so that a slow connect does not
+                // delay `set_down`.
                 let Ok(server) = TcpStream::connect(&upstream) else {
                     let _ = client.shutdown(Shutdown::Both);
                     continue;
                 };
+                // Check `down` again and register the connection under the lock, so that
+                // `set_down` cannot miss a connection accepted at the same time.
+                let mut conns = conns2.lock().unwrap();
+                if down2.load(Ordering::SeqCst) {
+                    let _ = client.shutdown(Shutdown::Both);
+                    let _ = server.shutdown(Shutdown::Both);
+                    continue;
+                }
                 conns.push(client.try_clone().unwrap());
                 conns.push(server.try_clone().unwrap());
                 drop(conns);

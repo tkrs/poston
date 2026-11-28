@@ -203,9 +203,22 @@ where
                 }
             })?;
 
-            let reply = AckReply::try_from(resp_buf.as_ref())
-                .map_err(StreamError::Buffer)
-                .map_err(RetryError::transient)?;
+            // On a malformed or mismatched reply, the replies on this connection may be out of
+            // step (for example after a partial read), so close it and retry on a new one.
+            // Otherwise every later chunk on this connection would get a mismatched reply.
+            let reply = match AckReply::try_from(resp_buf.as_ref()) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    warn!(
+                        "Failed to decode response, chunk: {}, cause: {:?}",
+                        chunk, e
+                    );
+                    if let Err(err) = self.close() {
+                        debug!("Failed to close the stream, cause: {:?}", err);
+                    }
+                    return Err(RetryError::transient(StreamError::Buffer(e)));
+                }
+            };
             if reply.ack == chunk {
                 Ok(())
             } else {
@@ -213,6 +226,9 @@ where
                     "Did not match ack and chunk, ack: {}, chunk: {}",
                     reply.ack, chunk
                 );
+                if let Err(err) = self.close() {
+                    debug!("Failed to close the stream, cause: {:?}", err);
+                }
 
                 Err(RetryError::transient(StreamError::AckUnmatched(
                     reply.ack,
@@ -500,5 +516,67 @@ mod tests {
         stream.close().unwrap();
         stream.close().unwrap();
         assert_eq!(CLOSED.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reconnect_after_ack_mismatch() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        static CONNECTS: AtomicUsize = AtomicUsize::new(0);
+        static READS: AtomicUsize = AtomicUsize::new(0);
+
+        const CHUNK: &str = "ZmFlNWZjNjEtY2UwZC00NGE5LWI1ZTMtM2YzZjhiNTQ3ZmEw";
+
+        #[derive(Debug)]
+        struct MS;
+        impl Connect<MS> for MS {
+            fn connect<A>(_addr: A, _s: ConnectionSettings) -> io::Result<MS>
+            where
+                A: ToSocketAddrs + Clone,
+            {
+                CONNECTS.fetch_add(1, Ordering::SeqCst);
+                Ok(MS)
+            }
+            fn close(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Write for MS {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for MS {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                // {"ack": CHUNK}; the first reply has a different ack.
+                let mut reply = vec![0x81, 0xa3, b'a', b'c', b'k', 0xd9, 0x30];
+                reply.extend_from_slice(CHUNK.as_bytes());
+                if READS.fetch_add(1, Ordering::SeqCst) == 0 {
+                    *reply.last_mut().unwrap() = b'x';
+                }
+                buf[..reply.len()].copy_from_slice(&reply);
+                Ok(reply.len())
+            }
+        }
+
+        let settings = ConnectionSettings {
+            write_retry_timeout: Duration::from_secs(5),
+            write_retry_max_delay: Duration::from_millis(10),
+            write_retry_initial_delay: Duration::from_millis(1),
+            read_retry_timeout: Duration::from_secs(5),
+            read_retry_max_delay: Duration::from_millis(10),
+            read_retry_initial_delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let mut stream: Stream<String, MS> = Stream::connect("addr".to_string(), settings).unwrap();
+        (&mut stream).write_and_read(&[0x01], CHUNK).unwrap();
+
+        // The mismatched reply closes the connection, and the retry uses a new one.
+        assert_eq!(READS.load(Ordering::SeqCst), 2);
+        assert_eq!(CONNECTS.load(Ordering::SeqCst), 2);
     }
 }
