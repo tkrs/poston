@@ -1,10 +1,8 @@
-#[macro_use]
-extern crate serde_derive;
-
 use log::info;
 use poston::{Client, Settings, WorkerPool};
 use rand::prelude::*;
 use rand::{self, distr::Alphanumeric};
+use serde::Serialize;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant, SystemTime};
 use std::{iter, thread};
@@ -56,7 +54,7 @@ fn main() {
                     .collect();
                 let age: u32 = rng.random_range(1..100);
 
-                let tag = format!("test.human.age.{}", &age);
+                let tag = format!("test.human.age.{}", age);
                 let a = Human { age, name };
                 let timestamp = SystemTime::now();
 

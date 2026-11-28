@@ -1,6 +1,7 @@
 use crate::connect::*;
 use crate::queue::*;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use log::{error, info, trace, warn};
 use std::fmt::Debug;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -45,10 +46,10 @@ impl Worker {
     }
 
     pub fn join_handler(&mut self) {
-        if let Some(h) = self.handler.take() {
-            if let Err(e) = h.join() {
-                error!("Couldn't join on the associated thread: {:?}", e);
-            }
+        if let Some(h) = self.handler.take()
+            && let Err(e) = h.join()
+        {
+            error!("Couldn't join on the associated thread: {:?}", e);
         }
     }
 }

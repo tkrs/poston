@@ -1,6 +1,6 @@
 use crate::buffer::{AckReply, BufferError};
 use backoff::{Error as RetryError, ExponentialBackoff};
-use std::cell::RefCell;
+use log::{debug, error, warn};
 use std::fmt::Debug;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
@@ -25,9 +25,9 @@ pub trait WriteRead {
 #[derive(Debug)]
 pub struct Stream<A, S> {
     addr: A,
-    stream: RefCell<S>,
+    stream: S,
     settings: ConnectionSettings,
-    should_reconnect: RefCell<bool>,
+    should_reconnect: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -54,26 +54,24 @@ where
 {
     pub fn connect(addr: A, settings: ConnectionSettings) -> io::Result<Stream<A, S>> {
         let stream = connect_with_retry(addr.clone(), settings)?;
-        let stream = RefCell::new(stream);
-        let should_reconnect = RefCell::new(false);
         Ok(Self {
             addr,
             stream,
             settings,
-            should_reconnect,
+            should_reconnect: false,
         })
     }
 
     pub fn close(&mut self) -> io::Result<()> {
-        if self.should_reconnect.replace(true) {
+        if std::mem::replace(&mut self.should_reconnect, true) {
             // Already closed; avoid shutting down the socket twice.
             return Ok(());
         }
-        self.stream.borrow_mut().close()
+        self.stream.close()
     }
 
     fn should_reconnect(&self) -> bool {
-        *self.should_reconnect.borrow()
+        self.should_reconnect
     }
 
     fn write_retry_initial_delay(&self) -> Duration {
@@ -105,8 +103,8 @@ where
     fn reconnect(&mut self) -> io::Result<()> {
         debug!("Start reconnect()");
         let stream = connect_with_retry(self.addr.clone(), self.settings)?;
-        *self.should_reconnect.borrow_mut() = false;
-        *self.stream.borrow_mut() = stream;
+        self.should_reconnect = false;
+        self.stream = stream;
         debug!("End reconnect()");
         Ok(())
     }
@@ -117,11 +115,11 @@ where
     S: Write,
 {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stream.borrow_mut().write(buf)
+        self.stream.write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.borrow_mut().flush()
+        self.stream.flush()
     }
 }
 
@@ -130,7 +128,7 @@ where
     S: Read,
 {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.borrow_mut().read(buf)
+        self.stream.read(buf)
     }
 }
 
@@ -216,7 +214,7 @@ where
                     reply.ack, chunk
                 );
 
-                Err(RetryError::transient(StreamError::AckUmatched(
+                Err(RetryError::transient(StreamError::AckUnmatched(
                     reply.ack,
                     chunk.to_string(),
                 )))
@@ -287,19 +285,19 @@ pub enum StreamError {
     #[error("buffer error")]
     Buffer(#[from] BufferError),
     #[error("request chunk and response ack-id did not match, {0} /= {1}")]
-    AckUmatched(String, String),
+    AckUnmatched(String, String),
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{io, Duration, ToSocketAddrs};
     use super::{Connect, ConnectionSettings, Reconnect, Stream};
+    use super::{Duration, ToSocketAddrs, io};
     use std::collections::VecDeque;
     use std::convert::From;
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::LazyLock;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug)]
     pub struct TestStream(AtomicUsize);
@@ -316,7 +314,7 @@ mod tests {
             {
                 if addr.to_socket_addrs().is_ok() {
                     let count = CONN_COUNT.fetch_add(1, Ordering::SeqCst);
-                    if count % 20 == 0 {
+                    if count.is_multiple_of(20) {
                         Ok(TestStream(AtomicUsize::new(1)))
                     } else {
                         Err(io::Error::from(io::ErrorKind::ConnectionRefused))
@@ -390,6 +388,7 @@ mod tests {
     #[test]
     fn read_and_write() {
         use super::*;
+        use std::cell::RefCell;
 
         #[derive(Debug)]
         struct TS;

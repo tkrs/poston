@@ -1,4 +1,5 @@
 use itertools::Itertools;
+use log::{error, warn};
 use uuid::Uuid;
 
 use crate::connect::*;
@@ -30,10 +31,23 @@ struct Message {
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RecoverySettings {
     recovery_mode: RecoveryMode,
+    max_failed_entries: Option<usize>,
 }
 impl RecoverySettings {
     pub fn new(recovery_mode: RecoveryMode) -> Self {
-        Self { recovery_mode }
+        Self {
+            recovery_mode,
+            max_failed_entries: None,
+        }
+    }
+
+    /// Limits the number of entries kept for retry in [`RecoveryMode::Enqueue`].
+    ///
+    /// When the limit is exceeded, the oldest chunks are discarded with an error log.
+    /// Without this setting, failed entries are kept without limit.
+    pub fn with_max_failed_entries(mut self, max_failed_entries: usize) -> Self {
+        self.max_failed_entries = Some(max_failed_entries);
+        self
     }
 }
 
@@ -54,25 +68,40 @@ impl<S: WriteRead> QueueHandler<S> {
         }
     }
 
+    fn failed_entries(&self) -> usize {
+        self.failed_emitters.iter().map(|e| e.len()).sum()
+    }
+
+    /// Discards the oldest failed emitters until the retained entries fit in the limit.
+    fn evict_failed_emitters(&mut self) {
+        let Some(max) = self.recovery_settings.max_failed_entries else {
+            return;
+        };
+        let mut retained = self.failed_entries();
+        while retained > max {
+            let Some(emitter) = self.failed_emitters.pop_front() else {
+                break;
+            };
+            retained -= emitter.len();
+            error!(
+                "Tag '{}' failed entries exceeded the limit ({}); {} entries are discarded. chunk: {}",
+                emitter.tag(),
+                max,
+                emitter.len(),
+                emitter.chunk_id()
+            );
+        }
+    }
+
     fn grouped_emitters(&mut self, size: Option<usize>) -> Vec<Emitter> {
         let mes_len = self.messages.len();
         let size = cmp::min(mes_len, size.unwrap_or(mes_len));
-        let messages = self.messages.drain(0..size).collect::<Vec<_>>();
-
-        messages
+        self.messages
+            .drain(0..size)
+            .map(|Message { tag, tm, raw }| (tag, (tm, raw)))
+            .into_group_map()
             .into_iter()
-            .into_group_map_by(|m| m.tag.clone())
-            .iter()
-            .map(|(key, chunk)| {
-                Emitter::new(
-                    key.clone(),
-                    Uuid::new_v4(),
-                    chunk
-                        .iter()
-                        .map(|Message { tm, raw, .. }| (*tm, raw.clone()))
-                        .collect(),
-                )
-            })
+            .map(|(tag, entries)| Emitter::new(tag, Uuid::new_v4(), entries))
             .collect()
     }
 }
@@ -115,13 +144,17 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
                     RecoveryMode::Discard => {
                         error!(
                             "Tag '{}' error occurred during emitting messages; they will be discarded. chunk: {}, cause: '{:?}'",
-                            emitter.tag(), emitter.chunk_id(), err
+                            emitter.tag(),
+                            emitter.chunk_id(),
+                            err
                         );
                     }
                     RecoveryMode::Enqueue => {
                         warn!(
                             "Tag '{}' error occurred during emitting messages; they will be retried on the next attempt, chunk: {}. cause: '{:?}'",
-                            emitter.tag(), emitter.chunk_id(), err
+                            emitter.tag(),
+                            emitter.chunk_id(),
+                            err
                         );
                         newly_failed.push(emitter);
                     }
@@ -133,10 +166,12 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
         for emitter in newly_failed.into_iter().rev() {
             self.failed_emitters.push_front(emitter);
         }
+
+        self.evict_failed_emitters();
     }
 
     fn len(&self) -> usize {
-        self.messages.len() + self.failed_emitters.iter().map(|e| e.len()).sum::<usize>()
+        self.messages.len() + self.failed_entries()
     }
 }
 
@@ -249,7 +284,7 @@ mod tests {
         struct W;
         impl WriteRead for W {
             fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
-                Err(StreamError::AckUmatched("x".into(), "y".into()))
+                Err(StreamError::AckUnmatched("x".into(), "y".into()))
             }
         }
 
@@ -323,7 +358,7 @@ mod tests {
         impl WriteRead for &mut W {
             fn write_and_read(&mut self, _buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
                 if self.fail {
-                    Err(StreamError::AckUmatched("x".into(), "y".into()))
+                    Err(StreamError::AckUnmatched("x".into(), "y".into()))
                 } else {
                     self.sent += 1;
                     Ok(())
@@ -360,7 +395,7 @@ mod tests {
     impl WriteRead for &mut Recorder {
         fn write_and_read(&mut self, buf: &[u8], _chunk: &str) -> Result<(), StreamError> {
             if self.fail {
-                Err(StreamError::AckUmatched("x".into(), "y".into()))
+                Err(StreamError::AckUnmatched("x".into(), "y".into()))
             } else {
                 // buf = [0x93, tag("a"), array_len(n), ...]; n < 16 in these tests.
                 self.sent.push((buf[3] & 0x0f) as usize);
@@ -437,5 +472,34 @@ mod tests {
         queue.flush(Some(2));
         assert_eq!(queue.flusher.sent, vec![5]);
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_failed_emitters_are_evicted_over_the_limit() {
+        let mut w = Recorder {
+            fail: true,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue).with_max_failed_entries(4);
+        let mut queue = QueueHandler::new(&mut w, settings);
+
+        // Failed chunks of sizes 2, 1, 2 (oldest first); total 5 exceeds the limit of 4.
+        for n in [2, 1, 2] {
+            for _ in 0..n {
+                queue.push("a".to_string(), now, vec![0xc0]);
+            }
+            queue.flush(None);
+        }
+        // The oldest chunk (2 entries) is discarded.
+        assert_eq!(
+            queue
+                .failed_emitters
+                .iter()
+                .map(|e| e.len())
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(queue.len(), 3);
     }
 }
