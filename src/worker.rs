@@ -1,6 +1,6 @@
 use crate::connect::*;
 use crate::queue::*;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use std::fmt::Debug;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -75,10 +75,16 @@ fn start_worker<S: WriteRead>(
                 HandleResult::Flushed => now = Instant::now(),
                 HandleResult::Terminated => break,
             },
-            Err(_) => {
+            Err(RecvTimeoutError::Timeout) => {
                 trace!("Start force flush messages");
                 queue.flush(Some(flush_size));
                 now = Instant::now();
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                warn!("Channel disconnected without a terminating message");
+                queue.flush(None);
+                log_remaining(&queue);
+                break;
             }
         };
     }
@@ -112,12 +118,24 @@ fn handle_message(
         Message::Terminating(sender) => {
             info!("Received a terminating message");
             queue.flush(None);
-            info!("Flushed, queue remaining: {}", queue.len());
+            log_remaining(queue);
             if let Err(e) = sender.send(()) {
                 warn!("Failed to notify termination: {:?}", e);
             }
             HandleResult::Terminated
         }
+    }
+}
+
+fn log_remaining(queue: &dyn Queue) {
+    let remaining = queue.len();
+    if remaining > 0 {
+        error!(
+            "Failed to flush on shutdown, {} entries are discarded",
+            remaining
+        );
+    } else {
+        info!("Flushed all entries");
     }
 }
 
@@ -228,5 +246,25 @@ mod tests {
         sender.send(Message::Terminating(sender2)).unwrap();
 
         receiver2.recv_timeout(Duration::from_millis(100)).unwrap();
+    }
+
+    #[test]
+    fn test_start_worker_exits_on_disconnect() {
+        let (sender, receiver) = unbounded::<Message>();
+        let (done_tx, done_rx) = bounded::<()>(1);
+
+        thread::spawn(move || {
+            start_worker(
+                WR,
+                receiver,
+                Duration::from_millis(1),
+                1,
+                RecoverySettings::default(),
+            );
+            done_tx.send(()).unwrap();
+        });
+        drop(sender);
+
+        done_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 }
