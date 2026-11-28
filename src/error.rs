@@ -1,20 +1,16 @@
-use crossbeam_channel::{RecvError, SendError};
-
-use crate::{buffer::BufferError, worker::Message};
-
 /// An error returned by [`Client`](crate::Client).
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum ClientError {
     /// The record could not be serialized.
-    #[error("buffer error")]
-    Buffer(#[from] BufferError),
-    /// The worker thread has stopped.
-    #[error("send error")]
-    SendChannel(#[from] SendError<Message>),
+    #[error("failed to serialize the record")]
+    Buffer(#[source] Box<dyn std::error::Error + Send + Sync>),
+    /// The worker thread has stopped, so the record is not queued.
+    #[error("the worker has stopped")]
+    SendChannel,
     /// The worker thread stopped before confirming termination.
-    #[error("receive error")]
-    ReceiveChannel(#[from] RecvError),
+    #[error("the worker stopped before confirming termination")]
+    ReceiveChannel,
     /// The queue limit set by
     /// [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries)
     /// is reached, so the record is not queued.

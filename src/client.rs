@@ -9,8 +9,8 @@ use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 
 pub trait Client {
@@ -38,7 +38,10 @@ pub struct WorkerPool {
     pending: Arc<AtomicUsize>,
     /// Limit of `pending`; `send` returns `QueueFull` when it is reached.
     max_pending: Option<usize>,
-    terminated: AtomicBool,
+    /// Whether `terminate` was called. `send` holds the read lock from checking it until
+    /// the record is in the channel, so that a concurrent `terminate` cannot put the
+    /// terminating message ahead of a record that `send` reports as queued.
+    terminated: RwLock<bool>,
 }
 
 impl WorkerPool {
@@ -87,7 +90,7 @@ impl WorkerPool {
             sender,
             pending,
             max_pending: settings.recovery_settings.max_queued_entries(),
-            terminated: AtomicBool::new(false),
+            terminated: RwLock::new(false),
         })
     }
 }
@@ -97,41 +100,83 @@ impl Client for WorkerPool {
     where
         A: Serialize,
     {
-        if self.terminated.load(Ordering::Acquire) {
+        let terminated = self.terminated.read().unwrap_or_else(|e| e.into_inner());
+        if *terminated {
             debug!("Worker does already closed.");
             return Err(ClientError::Terminated);
         }
 
-        let buf = a.pack().map_err(ClientError::Buffer)?;
+        // A cheap check first, so that a record refused anyway is not serialized.
+        if self.queue_is_full() {
+            return Err(ClientError::QueueFull);
+        }
+        let buf = a.pack().map_err(|e| ClientError::Buffer(Box::new(e)))?;
 
-        let pending = self.pending.fetch_add(1, Ordering::AcqRel);
-        if self.max_pending.is_some_and(|max| pending >= max) {
-            self.pending.fetch_sub(1, Ordering::AcqRel);
+        if !self.reserve() {
             return Err(ClientError::QueueFull);
         }
         self.sender
             .send(Message::Queuing(tag, timestamp, buf))
-            .map_err(|e| {
+            .map_err(|_| {
                 self.pending.fetch_sub(1, Ordering::AcqRel);
-                ClientError::SendChannel(e)
+                ClientError::SendChannel
             })
     }
 
     fn terminate(&self) -> Result<(), ClientError> {
-        if self.terminated.fetch_or(true, Ordering::SeqCst) {
-            info!("Worker does already terminated.");
-            return Ok(());
-        }
+        let receiver = {
+            let mut terminated = self.terminated.write().unwrap_or_else(|e| e.into_inner());
+            if *terminated {
+                info!("Worker does already terminated.");
+                return Ok(());
+            }
+            *terminated = true;
 
-        info!("Sending terminate message to worker.");
-
-        let (sender, receiver) = bounded::<()>(0);
-        self.sender
-            .send(Message::Terminating(sender))
-            .map_err(ClientError::SendChannel)?;
-        receiver.recv().map_err(ClientError::ReceiveChannel)?;
+            info!("Sending terminate message to worker.");
+            let (sender, receiver) = bounded::<()>(0);
+            self.sender
+                .send(Message::Terminating(sender))
+                .map_err(|_| ClientError::SendChannel)?;
+            receiver
+        };
+        receiver.recv().map_err(|_| ClientError::ReceiveChannel)?;
 
         Ok(())
+    }
+}
+
+impl WorkerPool {
+    fn queue_is_full(&self) -> bool {
+        self.max_pending
+            .is_some_and(|max| self.pending.load(Ordering::Acquire) >= max)
+    }
+
+    /// Takes a slot in the channel for one record. Returns false if the limit is reached;
+    /// the counter is not changed then, so a refused send never makes others fail.
+    fn reserve(&self) -> bool {
+        match self.max_pending {
+            None => {
+                self.pending.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Some(max) => {
+                let mut n = self.pending.load(Ordering::Acquire);
+                loop {
+                    if n >= max {
+                        return false;
+                    }
+                    match self.pending.compare_exchange_weak(
+                        n,
+                        n + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return true,
+                        Err(current) => n = current,
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -28,6 +28,8 @@ fn failed_chunks_are_retried_after_an_outage() {
         connection_retry_timeout: retry,
         write_retry_timeout: retry,
         read_retry_timeout: retry,
+        // The queue limit also limits the client channel; 10_000 is well above the 750
+        // records sent here, so `send` never returns `QueueFull` in this test.
         // A short retry interval, so that the retried chunks are sent well before shutdown
         // instead of depending on the 1s-10s default.
         recovery_settings: RecoverySettings::new(RecoveryMode::Enqueue)
