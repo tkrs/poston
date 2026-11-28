@@ -170,12 +170,24 @@ where
             };
 
             let mut resp_buf = [0u8; 55];
+            // Bytes of the reply received so far. Kept across read retries, so that a reply
+            // split across a read timeout is not misaligned.
+            let mut filled = 0;
 
             let read_op = || {
-                self.read_exact(&mut resp_buf).map_err(|e| {
+                while filled < resp_buf.len() {
+                    let e = match self.read(&mut resp_buf[filled..]) {
+                        Ok(0) => io::Error::from(io::ErrorKind::UnexpectedEof),
+                        Ok(n) => {
+                            filled += n;
+                            continue;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(e) => e,
+                    };
                     debug!("Failed to read response, chunk: {}, cause: {:?}", chunk, e);
                     use io::ErrorKind::*;
-                    match e.kind() {
+                    return Err(match e.kind() {
                         WouldBlock | TimedOut => RetryError::transient(StreamError::Network(e)),
                         UnexpectedEof | BrokenPipe | ConnectionAborted | ConnectionRefused
                         | ConnectionReset => {
@@ -185,8 +197,9 @@ where
                             RetryError::permanent(StreamError::Network(e))
                         }
                         _ => RetryError::Permanent(StreamError::Network(e)),
-                    }
-                })
+                    });
+                }
+                Ok(())
             };
 
             backoff::retry(read_backoff, read_op).map_err(|e| {
@@ -204,8 +217,10 @@ where
             })?;
 
             // On a malformed or mismatched reply, the replies on this connection may be out of
-            // step (for example after a partial read), so close it and retry on a new one.
-            // Otherwise every later chunk on this connection would get a mismatched reply.
+            // step, so close it; the next chunk is sent on a new connection. Otherwise every
+            // later chunk on this connection would get a mismatched reply. The error is
+            // permanent: retrying would not wait for anything useful, and only network errors
+            // are worth retrying.
             let reply = match AckReply::try_from(resp_buf.as_ref()) {
                 Ok(reply) => reply,
                 Err(e) => {
@@ -216,7 +231,7 @@ where
                     if let Err(err) = self.close() {
                         debug!("Failed to close the stream, cause: {:?}", err);
                     }
-                    return Err(RetryError::transient(StreamError::Buffer(e)));
+                    return Err(RetryError::permanent(StreamError::Buffer(e)));
                 }
             };
             if reply.ack == chunk {
@@ -230,7 +245,7 @@ where
                     debug!("Failed to close the stream, cause: {:?}", err);
                 }
 
-                Err(RetryError::transient(StreamError::AckUnmatched(
+                Err(RetryError::permanent(StreamError::AckUnmatched(
                     reply.ack,
                     chunk.to_string(),
                 )))
@@ -573,10 +588,77 @@ mod tests {
             ..Default::default()
         };
         let mut stream: Stream<String, MS> = Stream::connect("addr".to_string(), settings).unwrap();
-        (&mut stream).write_and_read(&[0x01], CHUNK).unwrap();
 
-        // The mismatched reply closes the connection, and the retry uses a new one.
-        assert_eq!(READS.load(Ordering::SeqCst), 2);
+        // The mismatched reply fails the chunk right away and closes the connection.
+        let ret = (&mut stream).write_and_read(&[0x01], CHUNK);
+        assert!(
+            matches!(ret, Err(StreamError::AckUnmatched(_, _))),
+            "{:?}",
+            ret
+        );
+        assert_eq!(READS.load(Ordering::SeqCst), 1);
+        assert_eq!(CONNECTS.load(Ordering::SeqCst), 1);
+
+        // The next chunk is sent on a new connection.
+        (&mut stream).write_and_read(&[0x01], CHUNK).unwrap();
         assert_eq!(CONNECTS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn read_continues_after_a_partial_reply() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        static READS: AtomicUsize = AtomicUsize::new(0);
+        const CHUNK: &str = "ZmFlNWZjNjEtY2UwZC00NGE5LWI1ZTMtM2YzZjhiNTQ3ZmEw";
+
+        #[derive(Debug)]
+        struct PS;
+        impl Connect<PS> for PS {
+            fn connect<A>(_addr: A, _s: ConnectionSettings) -> io::Result<PS>
+            where
+                A: ToSocketAddrs + Clone,
+            {
+                Ok(PS)
+            }
+            fn close(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Write for PS {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Read for PS {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let mut reply = vec![0x81, 0xa3, b'a', b'c', b'k', 0xd9, 0x30];
+                reply.extend_from_slice(CHUNK.as_bytes());
+                // The reply arrives in two parts with a read timeout in between.
+                let (part, n) = match READS.fetch_add(1, Ordering::SeqCst) {
+                    0 => (&reply[..20], 20),
+                    1 => return Err(io::Error::from(io::ErrorKind::WouldBlock)),
+                    _ => (&reply[20..], reply.len() - 20),
+                };
+                buf[..n].copy_from_slice(part);
+                Ok(n)
+            }
+        }
+
+        let settings = ConnectionSettings {
+            write_retry_timeout: Duration::from_secs(5),
+            write_retry_max_delay: Duration::from_millis(10),
+            write_retry_initial_delay: Duration::from_millis(1),
+            read_retry_timeout: Duration::from_secs(5),
+            read_retry_max_delay: Duration::from_millis(10),
+            read_retry_initial_delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let mut stream: Stream<String, PS> = Stream::connect("addr".to_string(), settings).unwrap();
+        (&mut stream).write_and_read(&[0x01], CHUNK).unwrap();
+        assert_eq!(READS.load(Ordering::SeqCst), 3);
     }
 }

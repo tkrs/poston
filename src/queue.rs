@@ -15,9 +15,9 @@ pub trait Queue {
     fn flush(&mut self, size: Option<usize>);
     /// Last flush before shutdown: sends every entry in chunks of at most `size` entries.
     ///
-    /// It stops at the first failure that involves fluentd (network error, ack mismatch, or
-    /// malformed reply), so that shutdown waits for at most one chunk's retries. Entries left
-    /// are reported as discarded.
+    /// It stops at the first network error, so that shutdown waits for at most one chunk's
+    /// retries. Other failures do not wait for retries, so the remaining chunks are still
+    /// sent. Entries left are reported as discarded.
     fn flush_on_shutdown(&mut self, size: usize);
     fn len(&self) -> usize;
 }
@@ -32,7 +32,7 @@ pub struct QueueHandler<S: WriteRead> {
     /// New entries discarded by the queue limit since the last report.
     discarded: usize,
     /// When discarded entries were last reported.
-    last_discard_report: Instant,
+    last_discard_report: Option<Instant>,
     /// When the warning about the queue limit was last logged.
     last_discard_warning: Option<Instant>,
 }
@@ -43,9 +43,9 @@ enum OnFailure {
     /// Normal flush: in Enqueue mode, stop at the first failure kept for retry,
     /// so that newer records never overtake older ones.
     KeepOrder,
-    /// Shutdown flush: stop at the first failure that involves fluentd, so that shutdown
-    /// does not block for the retry timeout once per remaining chunk. A pack failure does
-    /// not wait for anything, so the remaining chunks are still sent.
+    /// Shutdown flush: stop at the first network error, so that shutdown does not block
+    /// for the retry timeout once per remaining chunk. Other failures (pack failure, ack
+    /// mismatch, malformed reply) are not retried, so the remaining chunks are still sent.
     Shutdown,
 }
 
@@ -92,18 +92,20 @@ impl RecoverySettings {
     }
 }
 
+/// What to do with a chunk that could not be sent.
+///
+/// In both modes, a chunk is retried within the write, read, and reconnect retry timeouts
+/// before it counts as failed. If a chunk is written but its ack is not received (for
+/// example on a read timeout), the chunk is sent again, so fluentd may receive the same
+/// records twice.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum RecoveryMode {
     /// Discard chunks that fail to be sent.
     #[default]
     Discard,
     /// Keep chunks that fail to be sent because of a network error, and retry them on the
-    /// next flush. Chunks that fail for another reason (for example an ack mismatch) are
-    /// discarded.
-    ///
-    /// Delivery is at least once: if a chunk is written but its ack is not received
-    /// (for example on a read timeout), the chunk is sent again, so fluentd may receive
-    /// the same records twice.
+    /// next flush (at-least-once delivery). Chunks that fail for another reason (for
+    /// example an ack mismatch) are discarded.
     Enqueue,
 }
 
@@ -116,7 +118,7 @@ impl<S: WriteRead> QueueHandler<S> {
             flusher,
             recovery_settings,
             discarded: 0,
-            last_discard_report: Instant::now(),
+            last_discard_report: None,
             last_discard_warning: None,
         }
     }
@@ -140,12 +142,13 @@ impl<S: WriteRead> QueueHandler<S> {
 
     /// Reports discarded entries, at most once per [`DISCARD_REPORT_INTERVAL`] unless `force`.
     fn report_discarded(&mut self, force: bool) {
-        if self.discarded == 0
-            || (!force && self.last_discard_report.elapsed() < DISCARD_REPORT_INTERVAL)
-        {
+        let recently_reported = self
+            .last_discard_report
+            .is_some_and(|t| t.elapsed() < DISCARD_REPORT_INTERVAL);
+        if self.discarded == 0 || (!force && recently_reported) {
             return;
         }
-        self.last_discard_report = Instant::now();
+        self.last_discard_report = Some(Instant::now());
         let discarded = std::mem::take(&mut self.discarded);
         error!(
             "Queue reached the limit ({}); {} new entries are discarded",
@@ -321,14 +324,19 @@ impl<S: WriteRead> Queue for QueueHandler<S> {
 /// mismatch, malformed reply) concern one chunk, and retrying it could block every later
 /// chunk, so that chunk is discarded.
 fn should_retry(mode: RecoveryMode, err: &EmitterError) -> bool {
-    mode == RecoveryMode::Enqueue && matches!(err, EmitterError::Stream(StreamError::Network(_)))
+    mode == RecoveryMode::Enqueue && is_network_error(err)
+}
+
+/// Whether `err` is a network error (connect, write, or read failed).
+fn is_network_error(err: &EmitterError) -> bool {
+    matches!(err, EmitterError::Stream(StreamError::Network(_)))
 }
 
 /// Whether to stop emitting the remaining chunks after a chunk failed with `err`.
 fn should_stop(on_failure: OnFailure, retried: bool, err: &EmitterError) -> bool {
     match on_failure {
         OnFailure::KeepOrder => retried,
-        OnFailure::Shutdown => matches!(err, EmitterError::Stream(_)),
+        OnFailure::Shutdown => is_network_error(err),
     }
 }
 
@@ -645,10 +653,7 @@ mod tests {
         assert_eq!(queue.len(), 4);
 
         queue.flush(None);
-        assert_eq!(
-            queue.discarded, 2,
-            "not reported until the interval has passed"
-        );
+        assert_eq!(queue.discarded, 0, "the first report is logged right away");
         assert_eq!(
             queue
                 .failed_emitters
@@ -657,6 +662,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![3, 1]
         );
+
+        // Still full: more entries are discarded, but not reported until the interval passes.
+        queue.push("a".to_string(), now, vec![0xc0]);
+        queue.flush(None);
+        assert_eq!(queue.discarded, 1);
 
         queue.flusher.fail = false;
         queue.flush(None);
@@ -854,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_on_shutdown_stops_at_any_failure() {
+    fn test_flush_on_shutdown_continues_after_a_non_network_failure() {
         let mut w = FailFirstWithAckMismatch {
             calls: 0,
             sent: Vec::new(),
@@ -866,10 +876,9 @@ mod tests {
         }
 
         queue.flush_on_shutdown(100);
-        // "a" fails and is discarded; "b" and "c" are left and reported as discarded.
-        assert_eq!(queue.flusher.calls, 1);
-        assert!(queue.flusher.sent.is_empty());
-        assert_eq!(queue.len(), 2);
+        // "a" fails with an ack mismatch and is discarded; "b" and "c" are still sent.
+        assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
+        assert_eq!(queue.len(), 0);
     }
 
     #[test]
@@ -928,7 +937,7 @@ mod tests {
         assert!(!should_stop(OnFailure::KeepOrder, false, &pack_err));
 
         assert!(should_stop(OnFailure::Shutdown, false, &network));
-        assert!(should_stop(OnFailure::Shutdown, false, &ack_mismatch));
+        assert!(!should_stop(OnFailure::Shutdown, false, &ack_mismatch));
         assert!(!should_stop(OnFailure::Shutdown, false, &pack_err));
     }
 }
