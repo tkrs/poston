@@ -127,24 +127,21 @@ impl RecoverySettings {
         self
     }
 
-    /// Limits the number of entries held in the worker's queue: entries waiting to be sent,
-    /// chunks postponed after a network error (in both modes), and in
-    /// [`RecoveryMode::Enqueue`], chunks kept for retry.
+    /// Limits the number of records held for sending: records waiting in the channel from
+    /// [`Client::send`](crate::Client::send) to the worker, plus records in the worker's
+    /// queue (waiting to be sent, being sent, postponed after a network error, and in
+    /// [`RecoveryMode::Enqueue`], kept for retry).
     ///
-    /// When the limit is reached, newly received entries are discarded and entries
-    /// already held (including those kept for retry) are kept. A warning is logged
-    /// when entries start to be discarded, and the number of discarded entries is
-    /// logged at error level; each of them at most every 10 seconds, and the number
-    /// is also logged on shutdown. Without this setting, entries are kept without limit.
+    /// When the limit is reached, `send` returns
+    /// [`ClientError::QueueFull`](crate::ClientError::QueueFull) without blocking, and the
+    /// record is not queued; records already held are kept. During an outage this is how
+    /// records are refused, so callers can notice. Choose a limit that also covers the
+    /// records arriving while the worker waits for an ack. Without this setting, records
+    /// are held without limit.
     ///
-    /// Entries sent by [`Client::send`](crate::Client::send) first go through a channel
-    /// to the worker, which is also limited to `max_queued_entries` entries. The worker
-    /// takes entries from it only between sends, so while it waits for an ack or retries
-    /// a write, read, or reconnect, the channel fills up; then `send` returns
-    /// [`ClientError::QueueFull`](crate::ClientError::QueueFull) and the record is not
-    /// queued. Choose a limit that covers the entries arriving during such waits. Up to
-    /// twice `max_queued_entries` entries are held in total. Without this setting, the
-    /// channel is unbounded too.
+    /// As a safeguard, the worker also discards new records if its queue alone exceeds the
+    /// limit, logging a warning when that starts and the number discarded at error level
+    /// (each at most every 10 seconds, and the number also on shutdown).
     ///
     /// With `0`, every `send` returns `QueueFull`.
     pub fn with_max_queued_entries(mut self, max_queued_entries: usize) -> Self {

@@ -2,14 +2,14 @@ use crate::buffer::Buffer;
 use crate::connect;
 use crate::error::ClientError;
 use crate::queue::RecoverySettings;
-use crate::worker::{Message, Worker};
+use crate::worker::{Held, Message, Worker};
 use crossbeam_channel::{Sender, bounded, unbounded};
 use log::{debug, error, info};
 use serde::Serialize;
 use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
@@ -22,8 +22,9 @@ pub trait Client {
     /// worker's queue is full. Such losses are reported only in the logs.
     ///
     /// With [`RecoverySettings::with_max_queued_entries`](crate::RecoverySettings::with_max_queued_entries),
-    /// this returns [`ClientError::QueueFull`] without blocking when the channel to the
-    /// worker is full, and the record is not queued. After [`Client::terminate`], this
+    /// this returns [`ClientError::QueueFull`] without blocking when that many records are
+    /// already held (in the channel to the worker and in its queue), and the record is not
+    /// queued. After [`Client::terminate`], this
     /// returns [`ClientError::Terminated`].
     fn send<A>(&self, tag: String, a: &A, timestamp: SystemTime) -> Result<(), ClientError>
     where
@@ -34,10 +35,10 @@ pub trait Client {
 pub struct WorkerPool {
     worker: Worker,
     sender: Sender<Message>,
-    /// Records sent to the channel and not yet received by the worker.
-    pending: Arc<AtomicUsize>,
-    /// Limit of `pending`; `send` returns `QueueFull` when it is reached.
-    max_pending: Option<usize>,
+    /// Records waiting in the channel and in the worker's queue.
+    held: Arc<Held>,
+    /// Limit of the records held; `send` returns `QueueFull` when it is reached.
+    max_held: Option<usize>,
     /// Whether `terminate` was called. `send` holds the read lock from its final check
     /// until the record is in the channel (not while serializing), so that a concurrent
     /// `terminate` cannot put the terminating message ahead of a record that `send`
@@ -62,9 +63,9 @@ impl WorkerPool {
         A: ToSocketAddrs + Clone + Debug + Send + 'static,
     {
         // The channel itself is unbounded (a bounded one would allocate its whole capacity
-        // up front); the queue limit is enforced with the `pending` counter instead.
+        // up front); the queue limit is enforced on the `held` counts instead.
         let (sender, receiver) = unbounded();
-        let pending = Arc::new(AtomicUsize::new(0));
+        let held = Arc::new(Held::default());
 
         info!("Worker creating...");
 
@@ -85,7 +86,7 @@ impl WorkerPool {
             addr.clone(),
             conn_settings,
             receiver,
-            pending.clone(),
+            held.clone(),
             settings.flush_period,
             settings.max_flush_entries,
             settings.recovery_settings,
@@ -94,8 +95,8 @@ impl WorkerPool {
         Ok(Self {
             worker,
             sender,
-            pending,
-            max_pending: settings.recovery_settings.max_queued_entries(),
+            held,
+            max_held: settings.recovery_settings.max_queued_entries(),
             terminated: RwLock::new(false),
             terminated_hint: AtomicBool::new(false),
             terminate_done: (Mutex::new(None), Condvar::new()),
@@ -132,7 +133,7 @@ impl Client for WorkerPool {
         self.sender
             .send(Message::Queuing(tag, timestamp, buf))
             .map_err(|_| {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
+                self.held.pending.fetch_sub(1, Ordering::AcqRel);
                 ClientError::SendChannel
             })
     }
@@ -198,25 +199,26 @@ impl WorkerPool {
     }
 
     fn queue_is_full(&self) -> bool {
-        self.max_pending
-            .is_some_and(|max| self.pending.load(Ordering::Acquire) >= max)
+        self.max_held.is_some_and(|max| self.held.total() >= max)
     }
 
     /// Takes a slot in the channel for one record. Returns false if the limit is reached;
     /// the counter is not changed then, so a refused send never makes others fail.
     fn reserve(&self) -> bool {
-        match self.max_pending {
+        let pending = &self.held.pending;
+        match self.max_held {
             None => {
-                self.pending.fetch_add(1, Ordering::AcqRel);
+                pending.fetch_add(1, Ordering::AcqRel);
                 true
             }
             Some(max) => {
-                let mut n = self.pending.load(Ordering::Acquire);
+                let mut n = pending.load(Ordering::Acquire);
                 loop {
-                    if n >= max {
+                    let queued = self.held.queued.load(Ordering::Acquire);
+                    if n.saturating_add(queued) >= max {
                         return false;
                     }
-                    match self.pending.compare_exchange_weak(
+                    match pending.compare_exchange_weak(
                         n,
                         n + 1,
                         Ordering::AcqRel,

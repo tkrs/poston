@@ -10,6 +10,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+/// Counts of records held for sending, shared between the client and the worker so that
+/// the client can enforce the queue limit on their sum.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// Records sent to the channel and not yet received by the worker.
+    pub pending: AtomicUsize,
+    /// Records in the worker's queue (including a chunk being sent).
+    pub queued: AtomicUsize,
+}
+
+impl Held {
+    pub fn total(&self) -> usize {
+        self.pending
+            .load(Ordering::Acquire)
+            .saturating_add(self.queued.load(Ordering::Acquire))
+    }
+}
+
 #[derive(Debug)]
 pub struct Worker {
     handler: Option<thread::JoinHandle<()>>,
@@ -31,7 +49,7 @@ impl Worker {
         addr: A,
         conn_settings: ConnectionSettings,
         receiver: Receiver<Message>,
-        pending: Arc<AtomicUsize>,
+        held: Arc<Held>,
         flush_period: Duration,
         flush_size: usize,
         recovery_settings: RecoverySettings,
@@ -48,7 +66,7 @@ impl Worker {
             start_worker(
                 &mut stream,
                 receiver,
-                &pending,
+                &held,
                 flush_period,
                 flush_size,
                 recovery_settings,
@@ -83,12 +101,12 @@ pub enum Message {
     Terminating(Sender<()>),
 }
 
-/// `pending` counts the records sent to the channel and not yet received; the worker
-/// decrements it on each record it receives.
+/// Keeps `held` up to date: a received record moves from `pending` to `queued`, and
+/// `queued` follows the queue's length after each message or flush.
 fn start_worker<S: WriteRead>(
     stream: S,
     receiver: Receiver<Message>,
-    pending: &AtomicUsize,
+    held: &Held,
     flush_period: Duration,
     flush_size: usize,
     recovery_settings: RecoverySettings,
@@ -100,9 +118,14 @@ fn start_worker<S: WriteRead>(
         match receiver.recv_timeout(flush_period) {
             Ok(msg) => {
                 if matches!(msg, Message::Queuing(..)) {
-                    pending.fetch_sub(1, Ordering::AcqRel);
+                    // Count it as queued before it leaves `pending`, so the total never
+                    // looks lower than it is.
+                    held.queued.fetch_add(1, Ordering::AcqRel);
+                    held.pending.fetch_sub(1, Ordering::AcqRel);
                 }
-                match handle_message(msg, &now, flush_period, flush_size, &mut queue) {
+                let result = handle_message(msg, &now, flush_period, flush_size, &mut queue);
+                held.queued.store(queue.len(), Ordering::Release);
+                match result {
                     HandleResult::Queued => (),
                     HandleResult::Flushed => now = Instant::now(),
                     HandleResult::Terminated => break,
@@ -111,6 +134,7 @@ fn start_worker<S: WriteRead>(
             Err(RecvTimeoutError::Timeout) => {
                 trace!("Start force flush messages");
                 queue.flush(Some(flush_size));
+                held.queued.store(queue.len(), Ordering::Release);
                 now = Instant::now();
             }
             Err(RecvTimeoutError::Disconnected) => {
@@ -192,7 +216,7 @@ mod tests {
             addr,
             settings,
             receiver,
-            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Held::default()),
             Duration::from_millis(1),
             1,
             RecoverySettings::default(),
@@ -273,7 +297,7 @@ mod tests {
             start_worker(
                 WR,
                 receiver,
-                &AtomicUsize::new(0),
+                &Held::default(),
                 Duration::from_nanos(1),
                 1,
                 RecoverySettings::default(),
@@ -293,7 +317,7 @@ mod tests {
             start_worker(
                 WR,
                 receiver,
-                &AtomicUsize::new(0),
+                &Held::default(),
                 Duration::from_millis(1),
                 1,
                 RecoverySettings::default(),
@@ -314,7 +338,7 @@ mod tests {
             addr,
             ConnectionSettings::default(),
             receiver,
-            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Held::default()),
             Duration::from_millis(1),
             1,
             RecoverySettings::default(),

@@ -85,14 +85,14 @@ fn send_returns_queue_full_when_the_channel_is_full() {
     let server = SilentServer::start();
     let pool = WorkerPool::with_settings(&server.addr, &settings(Some(2))).expect("connect");
 
-    // The worker takes the first record, flushes it, and blocks waiting for the ack.
+    // The worker takes the first record, flushes it, and blocks waiting for the ack. That
+    // record still counts as held.
     send(&pool, 0).expect("first send");
     server.wait_for_data();
 
-    // Meanwhile the channel holds 2 records, and the 3rd is refused.
-    send(&pool, 1).expect("1st record in the channel");
-    send(&pool, 2).expect("2nd record in the channel");
-    let err = send(&pool, 3).expect_err("the channel is full");
+    // With a limit of 2, one more record fits, and the next is refused.
+    send(&pool, 1).expect("2nd record held");
+    let err = send(&pool, 2).expect_err("2 records are held");
     assert!(matches!(err, ClientError::QueueFull), "got {:?}", err);
 
     // Terminating does not wait for the channel to have room.
