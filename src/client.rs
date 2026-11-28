@@ -38,9 +38,10 @@ pub struct WorkerPool {
     pending: Arc<AtomicUsize>,
     /// Limit of `pending`; `send` returns `QueueFull` when it is reached.
     max_pending: Option<usize>,
-    /// Whether `terminate` was called. `send` holds the read lock from checking it until
-    /// the record is in the channel, so that a concurrent `terminate` cannot put the
-    /// terminating message ahead of a record that `send` reports as queued.
+    /// Whether `terminate` was called. `send` holds the read lock from its final check
+    /// until the record is in the channel (not while serializing), so that a concurrent
+    /// `terminate` cannot put the terminating message ahead of a record that `send`
+    /// reports as queued.
     terminated: RwLock<bool>,
 }
 
@@ -100,18 +101,24 @@ impl Client for WorkerPool {
     where
         A: Serialize,
     {
-        let terminated = self.terminated.read().unwrap_or_else(|e| e.into_inner());
-        if *terminated {
+        // Cheap checks first, so that a refused record is not serialized.
+        if self.is_terminated() {
             debug!("Worker does already closed.");
             return Err(ClientError::Terminated);
         }
-
-        // A cheap check first, so that a record refused anyway is not serialized.
         if self.queue_is_full() {
             return Err(ClientError::QueueFull);
         }
+
+        // Serialize without holding the lock: the caller's `Serialize` code may be slow, or
+        // may even call `send` on this pool, which would deadlock with a waiting
+        // `terminate`.
         let buf = a.pack().map_err(|e| ClientError::Buffer(Box::new(e)))?;
 
+        let terminated = self.terminated.read().unwrap_or_else(|e| e.into_inner());
+        if *terminated {
+            return Err(ClientError::Terminated);
+        }
         if !self.reserve() {
             return Err(ClientError::QueueFull);
         }
@@ -146,6 +153,10 @@ impl Client for WorkerPool {
 }
 
 impl WorkerPool {
+    fn is_terminated(&self) -> bool {
+        *self.terminated.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn queue_is_full(&self) -> bool {
         self.max_pending
             .is_some_and(|max| self.pending.load(Ordering::Acquire) >= max)

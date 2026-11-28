@@ -6,33 +6,61 @@ use poston::{Client, ClientError, RecoveryMode, RecoverySettings, Settings, Work
 use serde::Serialize;
 use std::io::Read;
 use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Serialize)]
 struct Rec {
     seq: u32,
 }
 
-/// Accepts connections and reads everything, but never replies.
-fn silent_server() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    thread::spawn(move || {
-        for conn in listener.incoming() {
-            let Ok(mut conn) = conn else { continue };
-            thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                while matches!(conn.read(&mut buf), Ok(n) if n > 0) {}
-            });
+/// A server that accepts connections and reads everything, but never replies.
+struct SilentServer {
+    addr: String,
+    /// Bytes received so far.
+    received: Arc<AtomicUsize>,
+}
+
+impl SilentServer {
+    fn start() -> SilentServer {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let counter = counter.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n @ 1..) = conn.read(&mut buf) {
+                        counter.fetch_add(n, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        SilentServer { addr, received }
+    }
+
+    /// Waits until some bytes arrive: the worker has written a chunk and is now waiting
+    /// for the ack.
+    fn wait_for_data(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.received.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the worker did not send anything"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
-    });
-    addr
+    }
 }
 
 fn settings(max_queued_entries: Option<usize>) -> Settings {
-    // The worker blocks for up to 1.5s waiting for an ack that never comes.
-    let wait = Duration::from_millis(1500);
+    // The worker blocks for up to 3s waiting for an ack that never comes.
+    let wait = Duration::from_secs(3);
     let mut recovery = RecoverySettings::new(RecoveryMode::Discard);
     if let Some(n) = max_queued_entries {
         recovery = recovery.with_max_queued_entries(n);
@@ -54,11 +82,12 @@ fn send(pool: &WorkerPool, seq: u32) -> Result<(), ClientError> {
 
 #[test]
 fn send_returns_queue_full_when_the_channel_is_full() {
-    let pool = WorkerPool::with_settings(&silent_server(), &settings(Some(2))).expect("connect");
+    let server = SilentServer::start();
+    let pool = WorkerPool::with_settings(&server.addr, &settings(Some(2))).expect("connect");
 
     // The worker takes the first record, flushes it, and blocks waiting for the ack.
     send(&pool, 0).expect("first send");
-    thread::sleep(Duration::from_millis(300));
+    server.wait_for_data();
 
     // Meanwhile the channel holds 2 records, and the 3rd is refused.
     send(&pool, 1).expect("1st record in the channel");
@@ -72,7 +101,8 @@ fn send_returns_queue_full_when_the_channel_is_full() {
 
 #[test]
 fn send_always_returns_queue_full_with_a_zero_limit() {
-    let pool = WorkerPool::with_settings(&silent_server(), &settings(Some(0))).expect("connect");
+    let server = SilentServer::start();
+    let pool = WorkerPool::with_settings(&server.addr, &settings(Some(0))).expect("connect");
     for seq in 0..10 {
         let err = send(&pool, seq).expect_err("a zero limit refuses every record");
         assert!(matches!(err, ClientError::QueueFull), "got {:?}", err);
@@ -82,7 +112,8 @@ fn send_always_returns_queue_full_with_a_zero_limit() {
 
 #[test]
 fn send_after_terminate_returns_terminated() {
-    let pool = WorkerPool::with_settings(&silent_server(), &settings(None)).expect("connect");
+    let server = SilentServer::start();
+    let pool = WorkerPool::with_settings(&server.addr, &settings(None)).expect("connect");
     pool.terminate().expect("terminate");
     let err = send(&pool, 0).expect_err("terminated");
     assert!(matches!(err, ClientError::Terminated), "got {:?}", err);
@@ -90,9 +121,10 @@ fn send_after_terminate_returns_terminated() {
 
 #[test]
 fn send_does_not_fail_without_a_queue_limit() {
-    let pool = WorkerPool::with_settings(&silent_server(), &settings(None)).expect("connect");
+    let server = SilentServer::start();
+    let pool = WorkerPool::with_settings(&server.addr, &settings(None)).expect("connect");
     send(&pool, 0).expect("first send");
-    thread::sleep(Duration::from_millis(300));
+    server.wait_for_data();
     for seq in 1..100 {
         send(&pool, seq).expect("an unbounded channel never fills up");
     }

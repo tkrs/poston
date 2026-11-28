@@ -3,7 +3,7 @@
 #[non_exhaustive]
 pub enum ClientError {
     /// The record could not be serialized.
-    #[error("failed to serialize the record")]
+    #[error("failed to serialize the record: {0}")]
     Buffer(#[source] Box<dyn std::error::Error + Send + Sync>),
     /// The worker thread has stopped, so the record is not queued.
     #[error("the worker has stopped")]
