@@ -1,10 +1,10 @@
 use crate::buffer::{AckReply, BufferError};
-use backoff::{Error as RetryError, ExponentialBackoff};
+use backon::{BlockingRetryable, ExponentialBuilder};
 use log::{debug, error, warn};
 use std::fmt::Debug;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub trait Connect<T> {
     fn connect<A>(addr: A, settings: ConnectionSettings) -> io::Result<T>
@@ -138,18 +138,16 @@ where
     S: Connect<S> + Read + Write,
 {
     fn write_and_read(&mut self, buf: &[u8], chunk: &str) -> Result<(), StreamError> {
-        let backoff = ExponentialBackoff {
-            current_interval: self.write_retry_initial_delay(),
-            initial_interval: self.write_retry_initial_delay(),
-            max_interval: self.write_retry_max_delay(),
-            max_elapsed_time: Some(self.write_retry_timeout()),
-            ..Default::default()
+        let backoff = Backoff {
+            initial_delay: self.write_retry_initial_delay(),
+            max_delay: self.write_retry_max_delay(),
+            timeout: self.write_retry_timeout(),
         };
 
         let op = || {
             if self.should_reconnect() {
                 self.reconnect()
-                    .map_err(|e| RetryError::transient(StreamError::Network(e)))?;
+                    .map_err(|e| RetryError::Transient(StreamError::Network(e)))?;
             }
             self.write_all(buf)
                 .and_then(|_| self.flush())
@@ -158,15 +156,13 @@ where
                     if let Err(err) = self.close() {
                         debug!("Failed to close the stream, cause: {:?}", err);
                     }
-                    RetryError::transient(StreamError::Network(e))
+                    RetryError::Transient(StreamError::Network(e))
                 })?;
 
-            let read_backoff = ExponentialBackoff {
-                current_interval: self.read_retry_initial_delay(),
-                initial_interval: self.read_retry_initial_delay(),
-                max_interval: self.read_retry_max_delay(),
-                max_elapsed_time: Some(self.read_retry_timeout()),
-                ..Default::default()
+            let read_backoff = Backoff {
+                initial_delay: self.read_retry_initial_delay(),
+                max_delay: self.read_retry_max_delay(),
+                timeout: self.read_retry_timeout(),
             };
 
             let mut resp_buf = [0u8; 55];
@@ -188,13 +184,13 @@ where
                     debug!("Failed to read response, chunk: {}, cause: {:?}", chunk, e);
                     use io::ErrorKind::*;
                     return Err(match e.kind() {
-                        WouldBlock | TimedOut => RetryError::transient(StreamError::Network(e)),
+                        WouldBlock | TimedOut => RetryError::Transient(StreamError::Network(e)),
                         UnexpectedEof | BrokenPipe | ConnectionAborted | ConnectionRefused
                         | ConnectionReset => {
                             if let Err(err) = self.close() {
                                 debug!("Failed to close the stream, cause: {:?}", err);
                             }
-                            RetryError::permanent(StreamError::Network(e))
+                            RetryError::Permanent(StreamError::Network(e))
                         }
                         _ => RetryError::Permanent(StreamError::Network(e)),
                     });
@@ -202,11 +198,11 @@ where
                 Ok(())
             };
 
-            backoff::retry(read_backoff, read_op).map_err(|e| {
+            read_backoff.retry(read_op).map_err(|e| {
                 warn!("Failed to read response, chunk: {}, cause: {:?}", chunk, e);
                 match e {
-                    RetryError::Permanent(e) => RetryError::transient(e),
-                    RetryError::Transient { err: e, .. } => {
+                    RetryError::Permanent(e) => RetryError::Transient(e),
+                    RetryError::Transient(e) => {
                         // close stream and retry will be skipped if it is WouldBlock/TimeOut.
                         if let Err(err) = self.close() {
                             debug!("Failed to close the stream, cause: {:?}", err);
@@ -231,7 +227,7 @@ where
                     if let Err(err) = self.close() {
                         debug!("Failed to close the stream, cause: {:?}", err);
                     }
-                    return Err(RetryError::permanent(StreamError::Buffer(e)));
+                    return Err(RetryError::Permanent(StreamError::Buffer(e)));
                 }
             };
             if reply.ack == chunk {
@@ -245,16 +241,14 @@ where
                     debug!("Failed to close the stream, cause: {:?}", err);
                 }
 
-                Err(RetryError::permanent(StreamError::AckUnmatched(
+                Err(RetryError::Permanent(StreamError::AckUnmatched(
                     reply.ack,
                     chunk.to_string(),
                 )))
             }
         };
 
-        backoff::retry(backoff, op).map_err(|e| match e {
-            RetryError::Permanent(err) | RetryError::Transient { err, .. } => err,
-        })
+        backoff.retry(op).map_err(RetryError::into_inner)
     }
 }
 
@@ -284,12 +278,10 @@ where
     A: ToSocketAddrs + Clone + Debug,
     C: Connect<C>,
 {
-    let backoff = ExponentialBackoff {
-        current_interval: settings.connect_retry_initial_delay,
-        initial_interval: settings.connect_retry_initial_delay,
-        max_interval: settings.connect_retry_max_delay,
-        max_elapsed_time: Some(settings.connect_retry_timeout),
-        ..Default::default()
+    let backoff = Backoff {
+        initial_delay: settings.connect_retry_initial_delay,
+        max_delay: settings.connect_retry_max_delay,
+        timeout: settings.connect_retry_timeout,
     };
 
     let op = || {
@@ -297,16 +289,61 @@ where
         debug!("Start connect to {:?}", addr);
         C::connect(&addr, settings).map_err(|err| {
             warn!("Failed to connect to {:?}", addr);
-            RetryError::transient(err)
+            RetryError::Transient(err)
         })
     };
 
-    backoff::retry(backoff, op).map_err(|e| match e {
-        RetryError::Permanent(err) | RetryError::Transient { err, .. } => {
-            error!("Failed to connect to server, cause: {:?}", err);
-            err
-        }
+    backoff.retry(op).map_err(|e| {
+        let err = e.into_inner();
+        error!("Failed to connect to server, cause: {:?}", err);
+        err
     })
+}
+
+/// Error from one attempt in a retry loop.
+#[derive(Debug)]
+enum RetryError<E> {
+    /// Worth retrying.
+    Transient(E),
+    /// Not worth retrying; stops the loop.
+    Permanent(E),
+}
+
+impl<E> RetryError<E> {
+    fn into_inner(self) -> E {
+        match self {
+            RetryError::Transient(e) | RetryError::Permanent(e) => e,
+        }
+    }
+}
+
+/// Exponential backoff for a retry loop.
+#[derive(Debug, Clone, Copy)]
+struct Backoff {
+    initial_delay: Duration,
+    max_delay: Duration,
+    /// Retries stop once this much time has passed since the first attempt, counting the
+    /// time spent in the attempts as well as the sleeps.
+    timeout: Duration,
+}
+
+impl Backoff {
+    /// Calls `op` until it succeeds, returns [`RetryError::Permanent`], or the timeout passes.
+    fn retry<T, E>(self, op: impl FnMut() -> Result<T, RetryError<E>>) -> Result<T, RetryError<E>> {
+        let start = Instant::now();
+        let builder = ExponentialBuilder::default()
+            .with_min_delay(self.initial_delay)
+            .with_max_delay(self.max_delay)
+            .with_factor(1.5)
+            .with_jitter()
+            .without_max_times()
+            // Limits the sleeps only; the wall-clock timeout is checked in `when` below.
+            .with_total_delay(Some(self.timeout));
+        op.retry(builder)
+            .sleep(std::thread::sleep)
+            .when(|e| matches!(e, RetryError::Transient(_)) && start.elapsed() < self.timeout)
+            .call()
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -660,5 +697,64 @@ mod tests {
         let mut stream: Stream<String, PS> = Stream::connect("addr".to_string(), settings).unwrap();
         (&mut stream).write_and_read(&[0x01], CHUNK).unwrap();
         assert_eq!(READS.load(Ordering::SeqCst), 3);
+    }
+
+    mod backoff {
+        use super::super::{Backoff, RetryError};
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+
+        fn backoff(timeout: Duration) -> Backoff {
+            Backoff {
+                initial_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(5),
+                timeout,
+            }
+        }
+
+        #[test]
+        fn retries_transient_errors_until_success() {
+            let calls = Cell::new(0);
+            let ret = backoff(Duration::from_secs(5)).retry(|| {
+                calls.set(calls.get() + 1);
+                if calls.get() < 3 {
+                    Err(RetryError::Transient("transient"))
+                } else {
+                    Ok(calls.get())
+                }
+            });
+            assert_eq!(ret.unwrap(), 3);
+        }
+
+        #[test]
+        fn stops_at_a_permanent_error() {
+            let calls = Cell::new(0);
+            let ret: Result<(), _> = backoff(Duration::from_secs(5)).retry(|| {
+                calls.set(calls.get() + 1);
+                Err(RetryError::Permanent("permanent"))
+            });
+            assert!(matches!(ret, Err(RetryError::Permanent("permanent"))));
+            assert_eq!(calls.get(), 1);
+        }
+
+        #[test]
+        fn timeout_counts_the_time_spent_in_attempts() {
+            // Each attempt takes 30ms, much longer than the sleeps between them, so the
+            // timeout is reached by the time spent in the attempts.
+            let calls = Cell::new(0);
+            let start = Instant::now();
+            let ret: Result<(), _> = backoff(Duration::from_millis(100)).retry(|| {
+                calls.set(calls.get() + 1);
+                std::thread::sleep(Duration::from_millis(30));
+                Err(RetryError::Transient("transient"))
+            });
+            assert!(matches!(ret, Err(RetryError::Transient("transient"))));
+            assert!(
+                calls.get() >= 3 && calls.get() <= 5,
+                "calls: {}",
+                calls.get()
+            );
+            assert!(start.elapsed() < Duration::from_millis(300));
+        }
     }
 }
