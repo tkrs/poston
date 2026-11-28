@@ -110,7 +110,7 @@ impl RecoverySettings {
     /// (a network error after the write, read, and reconnect retries).
     ///
     /// The wait starts at `initial` and doubles on each consecutive failure up to `max`,
-    /// and goes back to `initial` once a chunk is sent. While waiting, new entries are
+    /// and goes back to `initial` once fluentd answers. `initial` is capped at `max`. While waiting, new entries are
     /// queued (see [`RecoverySettings::with_max_queued_entries`]). The defaults are 1 second
     /// and 10 seconds. The last flush before shutdown does not wait.
     pub fn with_retry_interval(mut self, initial: Duration, max: Duration) -> Self {
@@ -119,8 +119,9 @@ impl RecoverySettings {
         self
     }
 
-    /// Limits the number of entries held in the worker's queue: entries waiting
-    /// to be sent plus, in [`RecoveryMode::Enqueue`], entries kept for retry.
+    /// Limits the number of entries held in the worker's queue: entries waiting to be sent,
+    /// chunks postponed after a network error (in both modes), and in
+    /// [`RecoveryMode::Enqueue`], chunks kept for retry.
     ///
     /// When the limit is reached, newly received entries are discarded and entries
     /// already held (including those kept for retry) are kept. A warning is logged
@@ -154,6 +155,10 @@ impl RecoverySettings {
 pub enum RecoveryMode {
     /// Discard chunks that fail to be sent. A chunk whose ack read timed out may still have
     /// been delivered.
+    ///
+    /// While fluentd is unreachable, only the chunk that failed is discarded; the untried
+    /// chunks and new entries are held until fluentd is back, so memory use grows during an
+    /// outage. Set [`RecoverySettings::with_max_queued_entries`] to bound it.
     #[default]
     Discard,
     /// Keep chunks that fail to be sent because of a network error, and retry them on a
@@ -187,7 +192,9 @@ impl<S: WriteRead> QueueHandler<S> {
     fn schedule_retry(&mut self) {
         let settings = &self.recovery_settings;
         let interval = match self.retry_interval {
-            None => settings.retry_initial_interval,
+            None => settings
+                .retry_initial_interval
+                .min(settings.retry_max_interval),
             Some(prev) => prev.saturating_mul(2).min(settings.retry_max_interval),
         };
         self.retry_interval = Some(interval);
@@ -296,10 +303,13 @@ impl<S: WriteRead> QueueHandler<S> {
 
         let mut emitters = emitters.into_iter();
         while let Some(mut emitter) = emitters.next() {
-            let Err(err) = emitter.emit(&mut self.flusher) else {
-                // fluentd is reachable again.
+            let result = emitter.emit(&mut self.flusher);
+            if !result.as_ref().is_err_and(is_network_error) {
+                // fluentd answered, so it is reachable again.
                 self.retry_interval = None;
                 self.retry_at = None;
+            }
+            let Err(err) = result else {
                 continue;
             };
             let network = is_network_error(&err);
@@ -1128,5 +1138,31 @@ mod tests {
         queue.flush(None);
         assert_eq!(queue.flusher.sent, vec![b'b', b'c']);
         assert_eq!(queue.len(), 0);
+    }
+
+    #[test]
+    fn test_retry_initial_interval_is_capped_at_the_max() {
+        let mut w = switch(true);
+        let settings = RecoverySettings::new(RecoveryMode::Enqueue)
+            .with_retry_interval(Duration::from_secs(30), Duration::from_secs(5));
+        let mut queue = QueueHandler::new(&mut w, settings);
+        queue.schedule_retry();
+        assert_eq!(queue.retry_interval, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn test_retry_interval_resets_when_fluentd_answers_with_a_non_network_error() {
+        let mut w = FailFirstWithAckMismatch {
+            calls: 0,
+            sent: Vec::new(),
+        };
+        let now = SystemTime::now();
+        let mut queue = QueueHandler::new(&mut w, no_wait(RecoveryMode::Enqueue));
+        queue.retry_interval = Some(Duration::from_secs(10));
+        queue.push("a".to_string(), now, vec![0xc0]);
+
+        // The ack mismatch shows that fluentd is reachable.
+        queue.flush(None);
+        assert_eq!(queue.retry_interval, None);
     }
 }

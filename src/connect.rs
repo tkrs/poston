@@ -96,14 +96,9 @@ where
     A: ToSocketAddrs + Clone + Debug,
     S: Connect<S>,
 {
-    /// Reconnects, retrying for at most `limit` (or the connect retry timeout if shorter).
-    fn reconnect_within(&mut self, limit: Duration) -> io::Result<()> {
+    fn reconnect(&mut self) -> io::Result<()> {
         debug!("Start reconnect()");
-        let settings = ConnectionSettings {
-            connect_retry_timeout: self.settings.connect_retry_timeout.min(limit),
-            ..self.settings
-        };
-        let stream = connect_with_retry(self.addr.clone(), settings)?;
+        let stream = connect_with_retry(self.addr.clone(), self.settings)?;
         self.should_reconnect = false;
         self.stream = stream;
         debug!("End reconnect()");
@@ -144,14 +139,10 @@ where
             max_delay: self.write_retry_max_delay(),
             timeout: self.write_retry_timeout(),
         };
-        let start = Instant::now();
 
         let op = || {
             if self.should_reconnect() {
-                // Reconnect within the time left for this write, so that a reconnect with a
-                // longer connect retry timeout does not hold the write past its timeout.
-                let left = backoff.timeout.saturating_sub(start.elapsed());
-                self.reconnect_within(left)
+                self.reconnect()
                     .map_err(|e| RetryError::Transient(StreamError::Network(e)))?;
             }
             self.write_all(buf)
@@ -342,7 +333,7 @@ struct Backoff {
 }
 
 impl Backoff {
-    const MIN_INITIAL_DELAY: Duration = Duration::from_millis(1);
+    const MIN_DELAY: Duration = Duration::from_millis(1);
 
     /// Calls `op` until it succeeds, returns [`RetryError::Permanent`], or the timeout passes.
     fn retry<T, E>(self, op: impl FnMut() -> Result<T, RetryError<E>>) -> Result<T, RetryError<E>> {
@@ -354,9 +345,9 @@ impl Backoff {
 
     fn delays(self, start: Instant) -> Delays {
         Delays {
-            // A zero initial delay would never grow and retry without sleeping.
-            current: self.initial_delay.max(Self::MIN_INITIAL_DELAY),
-            max: self.max_delay,
+            // A zero delay would never grow and retry without sleeping.
+            current: self.initial_delay.max(Self::MIN_DELAY),
+            max: self.max_delay.max(Self::MIN_DELAY),
             start,
             timeout: self.timeout,
         }
@@ -510,7 +501,7 @@ mod tests {
             ..Default::default()
         };
         let mut ret = Stream::<String, TestStream>::connect(addr, settings).unwrap();
-        ret.reconnect_within(Duration::MAX).unwrap();
+        ret.reconnect().unwrap();
     }
 
     #[test]
@@ -856,6 +847,13 @@ mod tests {
             let delays: Vec<_> = b.delays(Instant::now()).take(20).collect();
             assert!(delays.iter().all(|d| !d.is_zero()));
             assert!(delays.last().unwrap() > &Duration::from_millis(100));
+
+            // A zero max delay does not make the delays zero either.
+            let zero = Backoff {
+                max_delay: Duration::ZERO,
+                ..b
+            };
+            assert!(zero.delays(Instant::now()).take(5).all(|d| !d.is_zero()));
         }
 
         #[test]
@@ -877,41 +875,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn reconnect_within_stops_at_the_limit() {
-        use super::*;
-
-        #[derive(Debug)]
-        struct Refuse;
-        impl Connect<Refuse> for Refuse {
-            fn connect<A>(_addr: A, _s: ConnectionSettings) -> io::Result<Refuse>
-            where
-                A: ToSocketAddrs + Clone,
-            {
-                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
-            }
-            fn close(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let settings = ConnectionSettings {
-            connect_retry_initial_delay: Duration::from_millis(1),
-            connect_retry_max_delay: Duration::from_millis(10),
-            connect_retry_timeout: Duration::from_secs(60),
-            ..Default::default()
-        };
-        let mut stream = Stream {
-            addr: "addr".to_string(),
-            stream: Refuse,
-            settings,
-            should_reconnect: true,
-        };
-        let start = Instant::now();
-        assert!(stream.reconnect_within(Duration::from_millis(50)).is_err());
-        // Stops around 50ms instead of the 60s connect retry timeout.
-        assert!(start.elapsed() < Duration::from_secs(5));
     }
 }

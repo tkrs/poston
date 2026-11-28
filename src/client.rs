@@ -133,12 +133,16 @@ pub struct Settings {
     pub max_flush_entries: usize,
     pub connection_retry_initial_delay: Duration,
     pub connection_retry_max_delay: Duration,
+    /// How long to keep trying to connect, including a reconnect inside a write retry.
+    /// A write can therefore take up to `write_retry_timeout` plus this.
     pub connection_retry_timeout: Duration,
     pub write_timeout: Duration,
     pub read_timeout: Duration,
 
     pub write_retry_initial_delay: Duration,
     pub write_retry_max_delay: Duration,
+    /// How long to keep retrying to write a chunk and read its ack. A reconnect inside it
+    /// can add up to `connection_retry_timeout`.
     pub write_retry_timeout: Duration,
     pub read_retry_initial_delay: Duration,
     pub read_retry_max_delay: Duration,
