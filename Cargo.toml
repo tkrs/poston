@@ -19,6 +19,7 @@ maintenance = { status = "experimental" }
 backon = { version = "1.6", default-features = false, features = ["std"] }
 base64 = "0.23"
 crossbeam-channel = "0.5"
+fastrand = "2"
 log = "0.4"
 rmp = "0.8"
 rmp-serde = "1.1"

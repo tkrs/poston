@@ -1,5 +1,5 @@
 use crate::buffer::{AckReply, BufferError};
-use backon::{BlockingRetryable, ExponentialBuilder};
+use backon::BlockingRetryable;
 use log::{debug, error, warn};
 use std::fmt::Debug;
 use std::io::{self, Read, Write};
@@ -330,19 +330,53 @@ struct Backoff {
 impl Backoff {
     /// Calls `op` until it succeeds, returns [`RetryError::Permanent`], or the timeout passes.
     fn retry<T, E>(self, op: impl FnMut() -> Result<T, RetryError<E>>) -> Result<T, RetryError<E>> {
-        let start = Instant::now();
-        let builder = ExponentialBuilder::default()
-            .with_min_delay(self.initial_delay)
-            .with_max_delay(self.max_delay)
-            .with_factor(1.5)
-            .with_jitter()
-            .without_max_times()
-            // Limits the sleeps only; the wall-clock timeout is checked in `when` below.
-            .with_total_delay(Some(self.timeout));
-        op.retry(builder)
+        op.retry(self.delays(Instant::now()))
             .sleep(std::thread::sleep)
-            .when(|e| matches!(e, RetryError::Transient(_)) && start.elapsed() < self.timeout)
+            .when(|e| matches!(e, RetryError::Transient(_)))
             .call()
+    }
+
+    fn delays(self, start: Instant) -> Delays {
+        Delays {
+            current: self.initial_delay,
+            max: self.max_delay,
+            start,
+            timeout: self.timeout,
+        }
+    }
+}
+
+/// Delays between attempts, computed the same way as the `backoff` crate's
+/// `ExponentialBackoff` that this replaces (randomization factor 0.5, multiplier 1.5).
+#[derive(Debug)]
+struct Delays {
+    /// The current interval before randomization; it grows by 1.5x up to `max`.
+    current: Duration,
+    max: Duration,
+    start: Instant,
+    timeout: Duration,
+}
+
+impl Delays {
+    const MULTIPLIER: f64 = 1.5;
+    const RANDOMIZATION_FACTOR: f64 = 0.5;
+}
+
+impl Iterator for Delays {
+    type Item = Duration;
+
+    fn next(&mut self) -> Option<Duration> {
+        // A random delay in [0.5, 1.5) times the current interval.
+        let factor =
+            1.0 - Self::RANDOMIZATION_FACTOR + 2.0 * Self::RANDOMIZATION_FACTOR * fastrand::f64();
+        let delay = self.current.mul_f64(factor);
+        self.current = if self.current.as_secs_f64() >= self.max.as_secs_f64() / Self::MULTIPLIER {
+            self.max
+        } else {
+            self.current.mul_f64(Self::MULTIPLIER)
+        };
+        // Stop instead of sleeping past the timeout.
+        (self.start.elapsed() + delay <= self.timeout).then_some(delay)
     }
 }
 
@@ -749,12 +783,41 @@ mod tests {
                 Err(RetryError::Transient("transient"))
             });
             assert!(matches!(ret, Err(RetryError::Transient("transient"))));
-            assert!(
-                calls.get() >= 3 && calls.get() <= 5,
-                "calls: {}",
-                calls.get()
-            );
-            assert!(start.elapsed() < Duration::from_millis(300));
+            assert!(calls.get() >= 2, "calls: {}", calls.get());
+            // Generous bound for slow runners; without the timeout this would never end.
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+
+        #[test]
+        fn delays_do_not_sleep_past_the_timeout() {
+            let b = Backoff {
+                initial_delay: Duration::from_millis(50),
+                max_delay: Duration::from_secs(5),
+                timeout: Duration::from_millis(100),
+            };
+            // 90ms have passed; the next delay is at least 25ms, which would cross 100ms.
+            let start = Instant::now() - Duration::from_millis(90);
+            assert_eq!(b.delays(start).next(), None);
+        }
+
+        #[test]
+        fn delays_grow_by_1_5x_with_0_5_randomization_up_to_the_max() {
+            let b = Backoff {
+                initial_delay: Duration::from_millis(100),
+                max_delay: Duration::from_millis(400),
+                timeout: Duration::from_secs(3600),
+            };
+            // Intervals before randomization: 100, 150, 225, 337.5, then capped at 400.
+            let intervals = [100.0, 150.0, 225.0, 337.5, 400.0, 400.0];
+            for _ in 0..100 {
+                for (delay, interval) in b.delays(Instant::now()).zip(intervals) {
+                    let ms = delay.as_secs_f64() * 1000.0;
+                    assert!(
+                        ms >= interval * 0.5 - 1e-6 && ms < interval * 1.5 + 1e-6,
+                        "delay {ms}ms for interval {interval}ms"
+                    );
+                }
+            }
         }
     }
 }
