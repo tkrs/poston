@@ -139,7 +139,7 @@ impl Client for WorkerPool {
     }
 
     fn terminate(&self) -> Result<(), ClientError> {
-        if self.terminate_outcome.get().is_none() && self.is_terminated() {
+        if self.is_terminated() {
             info!("Worker does already terminated; waiting for it to finish.");
         }
         self.terminate_outcome
@@ -159,8 +159,9 @@ impl WorkerPool {
         }
     }
 
-    /// Stops the worker and waits for it to finish. Runs only once, from the first
-    /// `terminate`.
+    /// Stops the worker and waits for it to finish. Runs from the first `terminate`, and
+    /// again from a later one only if an earlier run panicked (`OnceLock` is then left
+    /// empty).
     fn run_termination(&self) -> TerminateOutcome {
         let receiver = {
             let mut terminated = self.terminated.write().unwrap_or_else(|e| e.into_inner());
