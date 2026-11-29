@@ -146,7 +146,7 @@ impl Client for WorkerPool {
         });
         if !ran {
             info!(
-                "Waited for another terminate call to finish; outcome: {:?}",
+                "terminate was already run by another call; outcome: {:?}",
                 outcome
             );
         }
