@@ -140,7 +140,7 @@ impl Client for WorkerPool {
 
     fn terminate(&self) -> Result<(), ClientError> {
         if let Some(outcome) = self.terminate_outcome.get() {
-            info!("Worker has already been terminated.");
+            info!("terminate was already called; outcome: {:?}", outcome);
             return outcome.into_result();
         }
         let mut ran = false;
@@ -149,7 +149,10 @@ impl Client for WorkerPool {
             self.run_termination()
         });
         if !ran {
-            info!("Worker was terminated by another call; waited for it to finish.");
+            info!(
+                "Waited for another terminate call to finish; outcome: {:?}",
+                outcome
+            );
         }
         outcome.into_result()
     }
