@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::io;
 use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime};
 
 pub trait Client {
@@ -46,9 +46,9 @@ pub struct WorkerPool {
     terminated: RwLock<bool>,
     /// A copy of `terminated` for the cheap check before serializing, without the lock.
     terminated_hint: AtomicBool,
-    /// The outcome of the first `terminate`, set once it has finished, so that later calls
-    /// can wait for it and report the same outcome.
-    terminate_done: (Mutex<Option<TerminateOutcome>>, Condvar),
+    /// The outcome of the first `terminate`, set once it has finished. Later calls block in
+    /// `get_or_init` until then, and report the same outcome.
+    terminate_outcome: OnceLock<TerminateOutcome>,
 }
 
 impl WorkerPool {
@@ -99,7 +99,7 @@ impl WorkerPool {
             max_held: settings.recovery_settings.max_queued_entries(),
             terminated: RwLock::new(false),
             terminated_hint: AtomicBool::new(false),
-            terminate_done: (Mutex::new(None), Condvar::new()),
+            terminate_outcome: OnceLock::new(),
         })
     }
 }
@@ -139,30 +139,12 @@ impl Client for WorkerPool {
     }
 
     fn terminate(&self) -> Result<(), ClientError> {
-        let receiver = {
-            let mut terminated = self.terminated.write().unwrap_or_else(|e| e.into_inner());
-            if *terminated {
-                drop(terminated);
-                info!("Worker does already terminated; waiting for it to finish.");
-                return self.wait_for_termination().into_result();
-            }
-            *terminated = true;
-            self.terminated_hint.store(true, Ordering::Release);
-
-            info!("Sending terminate message to worker.");
-            let (sender, receiver) = bounded::<()>(0);
-            if self.sender.send(Message::Terminating(sender)).is_err() {
-                self.finish_termination(TerminateOutcome::SendChannel);
-                return Err(ClientError::SendChannel);
-            }
-            receiver
-        };
-        let outcome = match receiver.recv() {
-            Ok(()) => TerminateOutcome::Done,
-            Err(_) => TerminateOutcome::ReceiveChannel,
-        };
-        self.finish_termination(outcome);
-        outcome.into_result()
+        if self.terminate_outcome.get().is_none() && self.is_terminated() {
+            info!("Worker does already terminated; waiting for it to finish.");
+        }
+        self.terminate_outcome
+            .get_or_init(|| self.run_termination())
+            .into_result()
     }
 }
 
@@ -177,20 +159,27 @@ impl WorkerPool {
         }
     }
 
-    fn finish_termination(&self, outcome: TerminateOutcome) {
-        let (done, cvar) = &self.terminate_done;
-        *done.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
-        cvar.notify_all();
-    }
+    /// Stops the worker and waits for it to finish. Runs only once, from the first
+    /// `terminate`.
+    fn run_termination(&self) -> TerminateOutcome {
+        let receiver = {
+            let mut terminated = self.terminated.write().unwrap_or_else(|e| e.into_inner());
+            *terminated = true;
+            self.terminated_hint.store(true, Ordering::Release);
 
-    /// Waits for the first `terminate` to finish, and returns its outcome.
-    fn wait_for_termination(&self) -> TerminateOutcome {
-        let (done, cvar) = &self.terminate_done;
-        let done = done.lock().unwrap_or_else(|e| e.into_inner());
-        let done = cvar
-            .wait_while(done, |done| done.is_none())
-            .unwrap_or_else(|e| e.into_inner());
-        done.unwrap_or(TerminateOutcome::ReceiveChannel)
+            info!("Sending terminate message to worker.");
+            let (sender, receiver) = bounded::<()>(0);
+            if self.sender.send(Message::Terminating(sender)).is_err() {
+                return TerminateOutcome::SendChannel;
+            }
+            receiver
+        };
+        // The write lock is released before waiting, so that `send` is not blocked meanwhile
+        // and returns `Terminated` instead.
+        match receiver.recv() {
+            Ok(()) => TerminateOutcome::Done,
+            Err(_) => TerminateOutcome::ReceiveChannel,
+        }
     }
 
     fn is_terminated(&self) -> bool {
