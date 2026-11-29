@@ -121,6 +121,14 @@ fn send_after_terminate_returns_terminated() {
 }
 
 #[test]
+fn a_terminate_after_the_first_has_finished_returns_the_same_outcome() {
+    let server = SilentServer::start();
+    let pool = WorkerPool::with_settings(&server.addr, &settings(None)).expect("connect");
+    pool.terminate().expect("first terminate");
+    pool.terminate().expect("second terminate");
+}
+
+#[test]
 fn send_does_not_fail_without_a_queue_limit() {
     let server = SilentServer::start();
     let pool = WorkerPool::with_settings(&server.addr, &settings(None)).expect("connect");
